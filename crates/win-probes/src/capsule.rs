@@ -153,7 +153,7 @@ unsafe fn render(hwnd: HWND) -> Result<(f64, f64)> {
     ))
 }
 
-fn mouse(flags: u32) -> INPUT {
+pub fn mouse(flags: u32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -167,47 +167,8 @@ fn mouse(flags: u32) -> INPUT {
 }
 pub unsafe fn run(host: &Host) -> Result<Value> {
     let before = host.focused()?;
-    let instance = GetModuleHandleW(null_mut());
-    let name = wide("ProbeCapsule");
-    let class = WNDCLASSW {
-        lpfnWndProc: Some(window),
-        hInstance: instance,
-        lpszClassName: name.as_ptr(),
-        ..Default::default()
-    };
-    ensure!(RegisterClassW(&class) != 0, "capsule class");
-    let flags = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-    let hwnd = CreateWindowExW(
-        flags,
-        name.as_ptr(),
-        name.as_ptr(),
-        WS_POPUP,
-        POS.x,
-        POS.y,
-        SIZE_PX.cx,
-        SIZE_PX.cy,
-        null_mut(),
-        null_mut(),
-        instance,
-        null_mut(),
-    );
-    ensure!(!hwnd.is_null(), "capsule window");
-    let _window = Cleanup(|| {
-        DestroyWindow(hwnd);
-    });
-    let (draw_p95_ms, draw_rss_mb) = render(hwnd)?;
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    let mouse_msg = ((WM_LBUTTONDOWN << 16) | HTCLIENT) as isize;
-    ensure!(
-        SendMessageW(hwnd, WM_MOUSEACTIVATE, hwnd as usize, mouse_msg) == MA_NOACTIVATE as isize,
-        "WM_MOUSEACTIVATE did not return MA_NOACTIVATE"
-    );
-    MOUSE_ACTIVATE.set(0);
-    pump(80);
-    ensure!(
-        GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & flags == flags,
-        "capsule style"
-    );
+    let (overlay, draw_p95_ms, draw_rss_mb) = overlay()?;
+    let hwnd = overlay.0;
     let mut saved = POINT::default();
     ensure!(GetCursorPos(&mut saved) != 0, "cursor snapshot");
     let _cursor = Cleanup(|| {
@@ -243,4 +204,66 @@ pub unsafe fn run(host: &Host) -> Result<Value> {
         "samples":samples,"rss_mb":rss_mb()?, "draw_rss_mb":draw_rss_mb,
         "renderer":"GDI+", "draw_samples":FRAMES, "draw_p95_ms":draw_p95_ms, "draw_under_1ms":draw_p95_ms < 1.0}),
     )
+}
+
+pub struct Overlay(pub HWND);
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.0);
+        }
+    }
+}
+pub fn hits() -> (u32, u32) {
+    (DOWN.get(), UP.get())
+}
+pub fn point() -> POINT {
+    POINT {
+        x: POS.x + 172,
+        y: POS.y + 28,
+    }
+}
+pub unsafe fn overlay() -> Result<(Overlay, f64, f64)> {
+    DOWN.set(0);
+    UP.set(0);
+    let instance = GetModuleHandleW(null_mut());
+    let name = wide("ProbeCapsule");
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window),
+        hInstance: instance,
+        lpszClassName: name.as_ptr(),
+        ..Default::default()
+    };
+    ensure!(RegisterClassW(&class) != 0, "capsule class");
+    let flags = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    let hwnd = CreateWindowExW(
+        flags,
+        name.as_ptr(),
+        name.as_ptr(),
+        WS_POPUP,
+        POS.x,
+        POS.y,
+        SIZE_PX.cx,
+        SIZE_PX.cy,
+        null_mut(),
+        null_mut(),
+        instance,
+        null_mut(),
+    );
+    ensure!(!hwnd.is_null(), "capsule window");
+    let overlay = Overlay(hwnd);
+    let (draw_p95_ms, draw_rss_mb) = render(hwnd)?;
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    let mouse_msg = ((WM_LBUTTONDOWN << 16) | HTCLIENT) as isize;
+    ensure!(
+        SendMessageW(hwnd, WM_MOUSEACTIVATE, hwnd as usize, mouse_msg) == MA_NOACTIVATE as isize,
+        "WM_MOUSEACTIVATE did not return MA_NOACTIVATE"
+    );
+    MOUSE_ACTIVATE.set(0);
+    pump(80);
+    ensure!(
+        GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & flags == flags,
+        "capsule style"
+    );
+    Ok((overlay, draw_p95_ms, draw_rss_mb))
 }

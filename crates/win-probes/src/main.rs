@@ -2,9 +2,12 @@ mod capsule;
 mod clipboard;
 mod desktop;
 mod hotkeys;
-pub mod policy;
+mod observer;
+pub use win_probes::policy;
 mod privacy;
+mod trials;
 mod uipi;
+mod web;
 
 use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
@@ -50,6 +53,13 @@ fn run() -> Result<Value> {
             "capsule" => capsule::run(&host),
             "privacy" => privacy::run(&host),
             "clipboard" => clipboard::run(&host),
+            "cross" => observer::run(&host),
+            "native" => trials::native(&host),
+            "layouts" => trials::layouts(&host),
+            "screen" => trials::screen(&host),
+            "dib" => clipboard::large_dib(&host),
+            "editor" => web::editor(&host),
+            "browser" => web::run(&host),
             "uipi" => uipi::run(&host),
             _ => bail!("unknown probe"),
         }

@@ -2,17 +2,21 @@ use crate::desktop::*;
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use std::{
-    cell::Cell,
-    io::{self, BufRead, BufReader, Read, Write},
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    fs::File,
+    io::{self, BufRead, BufReader, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
     Security::*,
     System::{SystemServices::*, Threading::*},
-    UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 struct Handle(HANDLE);
@@ -55,7 +59,7 @@ unsafe fn integrity(root: HWND) -> Result<u32> {
     process_rid(process.0)
 }
 
-unsafe fn process_rid(process: HANDLE) -> Result<u32> {
+pub unsafe fn process_rid(process: HANDLE) -> Result<u32> {
     let mut token = null_mut();
     ensure!(
         OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0,
@@ -135,7 +139,7 @@ unsafe fn medium_token() -> Result<Handle> {
         "set medium IL: {}",
         io::Error::last_os_error()
     );
-    // A restricted copy of our own token does not require SeAssignPrimaryTokenPrivilege.
+    // Disable nonessential privileges on the lowered primary token.
     let mut restricted = null_mut();
     ensure!(
         CreateRestrictedToken(
@@ -155,84 +159,6 @@ unsafe fn medium_token() -> Result<Handle> {
     Ok(Handle(restricted))
 }
 
-unsafe fn launch(host: &Host, output: HANDLE) -> Result<Handle> {
-    let token = medium_token()?;
-    let exe: Vec<u16> = std::env::current_exe()?
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect();
-    let mut cmd = wide(&format!(
-        "probe uipi-child {} {} {}",
-        GetCurrentProcessId(),
-        host.root as usize,
-        host.edit as usize
-    ));
-
-    // Inherit only the report pipe, never arbitrary handles from the elevated runner.
-    let mut bytes = 0;
-    InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes);
-    ensure!(bytes > 0, "attribute list size");
-    let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-    let list = storage.as_mut_ptr().cast();
-    ensure!(
-        SetHandleInformation(output, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) != 0
-            && InitializeProcThreadAttributeList(list, 1, 0, &mut bytes) != 0,
-        "handle list"
-    );
-    let startup = STARTUPINFOEXW {
-        StartupInfo: STARTUPINFOW {
-            cb: size_of::<STARTUPINFOEXW>() as u32,
-            dwFlags: STARTF_USESTDHANDLES,
-            hStdOutput: output,
-            hStdError: output,
-            ..Default::default()
-        },
-        lpAttributeList: list,
-    };
-    let mut pi = PROCESS_INFORMATION::default();
-    let ok = UpdateProcThreadAttribute(
-        list,
-        0,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-        (&raw const output).cast(),
-        size_of::<HANDLE>(),
-        null_mut(),
-        null(),
-    ) != 0
-        && CreateProcessAsUserW(
-            token.0,
-            exe.as_ptr(),
-            cmd.as_mut_ptr(),
-            null(),
-            null(),
-            1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-            null(),
-            null(),
-            &startup.StartupInfo,
-            &mut pi,
-        ) != 0;
-    let error = io::Error::last_os_error();
-    DeleteProcThreadAttributeList(list);
-    ensure!(ok, "CreateProcessAsUserW: {error}");
-    CloseHandle(pi.hThread);
-    Ok(Handle(pi.hProcess))
-}
-
-thread_local! { static FOREGROUND: Cell<HWND> = const { Cell::new(null_mut()) }; }
-unsafe extern "system" fn switched(
-    _: HWINEVENTHOOK,
-    _: u32,
-    hwnd: HWND,
-    _: i32,
-    _: i32,
-    _: u32,
-    _: u32,
-) {
-    FOREGROUND.set(hwnd);
-}
-
 fn marker() -> [INPUT; 2] {
     [
         key(0, b'X' as u16, KEYEVENTF_UNICODE),
@@ -240,138 +166,372 @@ fn marker() -> [INPUT; 2] {
     ]
 }
 
+pub unsafe fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    if !hwnd.is_null() {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    pid
+}
+
+pub unsafe fn window_rid(hwnd: HWND) -> Result<u32> {
+    let p = Handle(OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION,
+        0,
+        window_pid(hwnd),
+    ));
+    ensure!(!p.0.is_null(), "query target process");
+    process_rid(p.0)
+}
+
+// Only these two anonymous pipe ends cross the boundary. No inherited handles,
+// shared files, environment dump or assumptions about standard streams.
+struct Channel {
+    tx: File,
+    rx: Receiver<String>,
+}
+impl Channel {
+    fn new(read: File, tx: File) -> Self {
+        let (send, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(read).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx, rx }
+    }
+    fn send(&mut self, v: Value) -> Result<()> {
+        writeln!(self.tx, "{v}")?;
+        Ok(())
+    }
+    unsafe fn read(&self, ms: u64, sent_only: bool) -> Result<Value> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) {
+            match self.rx.try_recv() {
+                Ok(line) => return Ok(serde_json::from_str(&line)?),
+                Err(TryRecvError::Disconnected) => anyhow::bail!("peer closed pipe"),
+                Err(TryRecvError::Empty) => {
+                    if sent_only {
+                        PeekMessageW(
+                            &mut MSG::default(),
+                            null_mut(),
+                            0,
+                            0,
+                            PM_NOREMOVE | PM_QS_SENDMESSAGE,
+                        );
+                        std::thread::yield_now();
+                    } else {
+                        crate::observer::poll();
+                        pump(1);
+                    }
+                }
+            }
+        }
+        anyhow::bail!("peer response timeout")
+    }
+}
+
+unsafe fn duplicate(process: HANDLE, h: HANDLE) -> Result<usize> {
+    let mut remote = null_mut();
+    ensure!(
+        DuplicateHandle(
+            GetCurrentProcess(),
+            h,
+            process,
+            &mut remote,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS
+        ) != 0,
+        "duplicate pipe"
+    );
+    Ok(remote as usize)
+}
+
+// Retry only for a disabled privilege already assigned to this test process.
+unsafe fn with_impersonation(create: impl FnOnce() -> u32) -> Result<u32> {
+    let mut token = null_mut();
+    ensure!(
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+            &mut token
+        ) != 0,
+        "open privilege token error {}",
+        GetLastError()
+    );
+    let token = Handle(token);
+    let mut luid = LUID::default();
+    ensure!(
+        LookupPrivilegeValueW(null(), SE_IMPERSONATE_NAME, &mut luid) != 0,
+        "impersonation lookup"
+    );
+    let desired = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    let mut previous = TOKEN_PRIVILEGES::default();
+    let mut bytes = 0;
+    SetLastError(0);
+    let ok = AdjustTokenPrivileges(
+        token.0,
+        0,
+        &desired,
+        size_of_val(&previous) as _,
+        &mut previous,
+        &mut bytes,
+    );
+    let error = GetLastError();
+    ensure!(
+        ok != 0 && error == 0,
+        "launch error 1314, impersonation unavailable {error}"
+    );
+    let result = create();
+    if previous.PrivilegeCount != 0 {
+        ensure!(
+            AdjustTokenPrivileges(token.0, 0, &previous, 0, null_mut(), null_mut()) != 0,
+            "privilege restore"
+        );
+    }
+    Ok(result)
+}
+
+const BOOT: u32 = WM_APP + 27;
+pub struct Peer {
+    channel: Channel,
+    process: Handle,
+    pub ids: Value,
+}
+
+impl Peer {
+    pub unsafe fn open(host: &Host) -> Result<Self> {
+        let high = process_rid(GetCurrentProcess())?;
+        ensure!(high == 12288, "expected High RID, got {high}");
+        let token = medium_token()?;
+        let exe: Vec<_> = std::env::current_exe()?
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let cmd = wide(&format!(
+            "probe uipi-child {} {} {}",
+            GetCurrentProcessId(),
+            host.root as usize,
+            host.edit as usize
+        ));
+        let mut env = Vec::new();
+        for name in [
+            "LOCALAPPDATA",
+            "SystemRoot",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "WIN_PROBE_DISPOSABLE",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                env.extend(format!("{name}=").encode_utf16());
+                env.extend(value.encode_wide().chain([0]));
+            }
+        }
+        env.push(0);
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as _,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let mut create = || {
+            let mut command = cmd.clone();
+            if CreateProcessWithTokenW(
+                token.0,
+                0,
+                exe.as_ptr(),
+                command.as_mut_ptr(),
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                env.as_ptr().cast(),
+                null(),
+                &si,
+                &mut pi,
+            ) != 0
+            {
+                0
+            } else {
+                GetLastError()
+            }
+        };
+        let first = create();
+        let retry = first == ERROR_PRIVILEGE_NOT_HELD;
+        let error = if retry {
+            with_impersonation(create)?
+        } else {
+            first
+        };
+        ensure!(error == 0, "CreateProcessWithTokenW error {error}");
+        let process = Handle(pi.hProcess);
+        let _thread = Handle(pi.hThread);
+        let (input, tx) = io::pipe()?;
+        let (rx, output) = io::pipe()?;
+        let read = duplicate(process.0, input.as_raw_handle())?;
+        let write = duplicate(process.0, output.as_raw_handle())?;
+        drop((input, output));
+        let start = Instant::now();
+        while PostThreadMessageW(pi.dwThreadId, BOOT, read, write as isize) == 0 {
+            ensure!(
+                start.elapsed() < Duration::from_secs(5)
+                    && WaitForSingleObject(process.0, 0) == WAIT_TIMEOUT,
+                "child queue unavailable, error {}",
+                GetLastError()
+            );
+            pump(2);
+        }
+        let channel = Channel::new(
+            File::from(OwnedHandle::from(rx)),
+            File::from(OwnedHandle::from(tx)),
+        );
+        let mut ids = channel.read(6000, false)?;
+        ids["privilege_retry"] = json!(retry);
+        ids["launcher"] = json!("CreateProcessWithTokenW");
+        ensure!(
+            ids["child_integrity_rid"] == 8192
+                && ids["parent_high_target_rid"] == high
+                && ids["child_pid"] == pi.dwProcessId
+                && process_rid(process.0)? == 8192,
+            "child identity {ids}"
+        );
+        Ok(Self {
+            channel,
+            process,
+            ids,
+        })
+    }
+    pub unsafe fn call(&mut self, op: &str, arg: usize) -> Result<Value> {
+        self.channel.send(json!([op, arg]))?;
+        let v = self.channel.read(8000, op == "null")?;
+        ensure!(v["op"] == op, "peer phase mismatch");
+        if let Some(error) = v["error"].as_str() {
+            anyhow::bail!("{op}: {error}")
+        }
+        Ok(v["data"].clone())
+    }
+    pub unsafe fn close(mut self) -> Result<()> {
+        self.call("end", 0)?;
+        let mut status = 1;
+        ensure!(
+            WaitForSingleObject(self.process.0, 2000) == WAIT_OBJECT_0
+                && GetExitCodeProcess(self.process.0, &mut status) != 0
+                && status == 0,
+            "child exit {status}"
+        );
+        Ok(())
+    }
+}
+
 pub unsafe fn child() -> Result<Value> {
-    let mut args = std::env::args().skip(2);
-    let pid: u32 = args.next().unwrap_or_default().parse()?;
-    let root = args.next().unwrap_or_default().parse::<usize>()? as HWND;
-    let edit = args.next().unwrap_or_default().parse::<usize>()? as HWND;
-    let self_rid = process_rid(GetCurrentProcess())?;
-    ensure!(
-        self_rid == SECURITY_MANDATORY_MEDIUM_RID as u32,
-        "child RID {self_rid}"
-    );
-    let mut owner = 0;
-    let tid = GetWindowThreadProcessId(root, &mut owner);
-    ensure!(
-        tid != 0 && owner == pid && IsChild(root, edit) != 0 && GetForegroundWindow() != root,
-        "expected inactive parent editor"
-    );
-    let hook = SetWinEventHook(
-        EVENT_SYSTEM_FOREGROUND,
-        EVENT_SYSTEM_FOREGROUND,
-        null_mut(),
-        Some(switched),
-        pid,
-        tid,
-        WINEVENT_OUTOFCONTEXT,
-    );
-    ensure!(
-        !hook.is_null(),
-        "foreground hook: {}",
-        io::Error::last_os_error()
-    );
-    println!("ready");
-    io::stdout().flush()?;
+    let mut msg = MSG::default();
     let start = Instant::now();
-    while FOREGROUND.get() != root && start.elapsed() < Duration::from_secs(5) {
-        pump(2);
+    while PeekMessageW(&mut msg, null_mut(), BOOT, BOOT, PM_REMOVE) == 0 {
+        ensure!(start.elapsed() < Duration::from_secs(6), "missing boot");
+        std::thread::sleep(Duration::from_millis(2));
     }
     ensure!(
-        UnhookWinEvent(hook) != 0 && FOREGROUND.get() == root,
-        "missed foreground switch"
+        msg.message == BOOT && msg.wParam != 0 && msg.lParam != 0,
+        "invalid boot"
     );
-
-    let (target_rid, times) = sample_integrity(root)?;
+    let mut ch = Channel::new(
+        File::from_raw_handle(msg.wParam as HANDLE),
+        File::from_raw_handle(msg.lParam as HANDLE),
+    );
+    let mut args = std::env::args().skip(2);
+    let pid: u32 = args.next().unwrap_or_default().parse()?;
+    let host = std::mem::ManuallyDrop::new(Host {
+        root: args.next().unwrap_or_default().parse::<usize>()? as HWND,
+        edit: args.next().unwrap_or_default().parse::<usize>()? as HWND,
+    });
     ensure!(
-        target_rid == SECURITY_MANDATORY_HIGH_RID as u32,
-        "target RID {target_rid}"
+        window_pid(host.root) == pid && IsChild(host.root, host.edit) != 0,
+        "invalid host"
     );
+    let rid = process_rid(GetCurrentProcess())?;
+    let high = window_rid(host.root)?;
+    ch.send(
+        json!({"child_integrity_rid":rid,"child_pid":GetCurrentProcessId(),
+        "parent_high_target_rid":high,"target_pid":pid}),
+    )?;
+    ensure!(rid == 8192 && high == 12288, "integrity mismatch");
+    let mut state = crate::observer::Observer::new(host.root)?;
+    loop {
+        let v = ch.read(60000, false)?;
+        let op = v[0].as_str().unwrap_or_default();
+        let arg = v[1].as_u64().unwrap_or_default() as usize;
+        let result = match op {
+            "check" => check(&host),
+            "end" => Ok(json!(true)),
+            _ => state.command(op, arg, &host),
+        };
+        ch.send(match result {
+            Ok(data) => json!({"op":op,"data":data}),
+            Err(e) => json!({"op":op,"error":e.to_string()}),
+        })?;
+        if op == "end" {
+            break;
+        }
+    }
+    Ok(json!({}))
+}
+
+unsafe fn check(host: &Host) -> Result<Value> {
+    let (target_rid, times) = sample_integrity(host.root)?;
     let mut info = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
+        cbSize: size_of::<GUITHREADINFO>() as _,
         ..Default::default()
     };
     ensure!(
-        GetGUIThreadInfo(tid, &mut info) != 0
-            && info.hwndFocus == edit
-            && GetForegroundWindow() == root,
-        "target lost focus before SendInput"
+        GetGUIThreadInfo(GetWindowThreadProcessId(host.root, null_mut()), &mut info) != 0
+            && info.hwndFocus == host.edit
+            && GetForegroundWindow() == host.root,
+        "target focus"
     );
     let input = marker();
-    let sent = SendInput(
-        input.len() as u32,
-        input.as_ptr(),
-        size_of::<INPUT>() as i32,
-    );
+    let sent = SendInput(2, input.as_ptr(), size_of::<INPUT>() as i32);
     ensure!(
-        GetForegroundWindow() == root,
+        GetForegroundWindow() == host.root,
         "foreground moved during SendInput"
     );
     Ok(
-        json!({"self_rid":self_rid, "target_rid":target_rid, "lookup_samples":times.len(),
-        "lookup_p95_ms":times[94].as_secs_f64()*1000.0, "lookup_max_ms":times[99].as_secs_f64()*1000.0,
-        "foreground_hook":true, "sendinput_count":sent}),
+        json!({"self_rid":process_rid(GetCurrentProcess())?,"target_rid":target_rid,
+        "lookup_samples":times.len(),"lookup_p95_ms":times[94].as_secs_f64()*1000.0,
+        "lookup_max_ms":times[99].as_secs_f64()*1000.0,"sendinput_count":sent}),
     )
 }
 
-unsafe fn empty_edit(edit: HWND) -> bool {
-    SetLastError(0);
-    GetWindowTextLengthW(edit) == 0 && GetLastError() == 0
-}
-
 pub unsafe fn run(host: &Host) -> Result<Value> {
-    let rid = integrity(host.root)?;
-    ensure!(
-        rid == SECURITY_MANDATORY_HIGH_RID as u32,
-        "High IL required, got {rid}"
-    );
-    // Positive control: same target, same UTF-16 input, same desktop.
     host.focused()?;
     inject(&marker())?;
     pump(100);
     let mut text = [0u16; 3];
     ensure!(
         GetWindowTextW(host.edit, text.as_mut_ptr(), 3) == 1
-            && text[0] == b'X' as u16
+            && text[0] == 88
             && SetWindowTextW(host.edit, wide("").as_ptr()) != 0,
         "same-IL input control"
     );
-    ensure!(empty_edit(host.edit), "control did not clear");
     let _other = Host::open()?;
-    let (reader, writer) = io::pipe()?;
-    let process = launch(host, writer.as_raw_handle())?;
-    drop(writer);
-    let mut reader = BufReader::new(reader);
-    let mut ready = String::new();
-    reader.read_line(&mut ready)?;
-    ensure!(ready.trim() == "ready", "child startup: {ready}");
-    SetForegroundWindow(host.root);
-    SetFocus(host.edit);
-    host.focused()?;
-    let initial_losses = losses(); // The deliberate switch deactivated the other editor.
-    let start = Instant::now();
-    loop {
-        let wait = WaitForSingleObject(process.0, 0);
-        if wait == WAIT_OBJECT_0 {
-            break;
-        }
-        ensure!(
-            wait == WAIT_TIMEOUT && start.elapsed() < Duration::from_secs(8),
-            "child wait failed or timed out"
-        );
-        pump(2);
-    }
+    let mut peer = Peer::open(host)?;
+    let switch = crate::observer::switch(host, &mut peer)?;
+    let initial = losses();
+    let mut data = peer.call("check", 0)?;
+    data["foreground_hook"] = switch["win_event_received"].clone();
+    data["identity"] = peer.ids.clone();
+    peer.close()?;
     pump(100);
-    let mut report = String::new();
-    reader.read_to_string(&mut report)?;
-    let mut status = 0;
-    ensure!(
-        GetExitCodeProcess(process.0, &mut status) != 0 && status == 0,
-        "child: {report}"
-    );
-    let mut data: Value = serde_json::from_str(&report)?;
     host.focused()?;
-    ensure!(losses() == initial_losses, "focus changed during input");
-    let empty = empty_edit(host.edit);
+    ensure!(losses() == initial, "focus changed during input");
+    SetLastError(0);
+    let empty = GetWindowTextLengthW(host.edit) == 0 && GetLastError() == 0;
     data["same_il_control"] = json!(true);
     data["target_empty"] = json!(empty);
     data["uipi_blocked_sendinput"] = json!(empty && data["sendinput_count"] == 0);

@@ -122,7 +122,11 @@ pub fn blocked(style: bool, uia: Option<bool>, process: &str, title: &str) -> bo
         uia,
         process,
         title,
-        &["keepass.exe", "keepassxc.exe", "1password.exe"],
+        &[
+            "protected-editor.exe",
+            "private-field.exe",
+            "secure-entry.exe",
+        ],
     )
 }
 pub fn blocked_with_list(
@@ -220,7 +224,7 @@ mod tests {
         assert!(blocked(true, Some(false), "", ""));
         assert!(blocked(false, Some(true), "", ""));
         assert!(blocked(false, None, "", ""));
-        assert!(blocked(false, Some(false), "KeePassXC.EXE", ""));
+        assert!(blocked(false, Some(false), "Private-Field.EXE", ""));
         assert!(blocked(false, Some(false), "", "Enter PASSWORD"));
     }
     #[test]

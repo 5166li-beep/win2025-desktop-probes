@@ -20,14 +20,3 @@ jobs:
             Architecture = $env:RUNNER_ARCH
           } | Format-List
           Write-Host 'No tunnel or remote login configured. This job ends immediately.'
-
-      # 可选自动诊断步骤位置。仅限无远程访问的测试，如自建演示窗口的帧时统计。
-      # GitHub 条款禁止用 Actions 提供远程桌面，禁止在本 job 中打开隧道。
-      # https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features
-      #
-      # 人眼验证动画或 Chrome 的独立路径（在自有测试机上操作，完全脱离 Actions）
-      # 1. 在隔离桌面复现同一版本，禁用个人账号和文件共享。
-      # 2. 通过自有 Cloudflare Tunnel + Access（仅本人、MFA、私网目标）
-      #    或 Tailscale（临时节点、ACL 仅允许本人设备）连接，不暴露公网端口。
-      # 3. 使用官方签名客户端，预设服务端到期策略，结束即撤销连接并清理节点。
-      # 此 job 结束会回收托管 VM，不会管理或销毁独立测试机和外部资源。

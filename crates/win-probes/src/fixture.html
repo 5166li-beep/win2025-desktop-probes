@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<textarea autofocus spellcheck="false"></textarea>
+<div contenteditable="true" spellcheck="false"></div>
+<p role="status" aria-live="polite" aria-atomic="true"></p>
+<script>
+const fields = [document.querySelector("textarea"), document.querySelector("div")];
+let index = 0, pastes = 0, live = 0;
+function mirror() {
+  const field = fields[index];
+  const text = index ? field.textContent : field.value;
+  document.title = "FIXTURE_ID|" + [index, pastes, live, +(document.activeElement === field && document.hasFocus()), text, "END"].join("|");
+}
+function select(i) {
+  index = i;
+  const field = fields[i];
+  if (i) field.textContent = "";
+  else field.value = "";
+  field.focus();
+  mirror();
+}
+addEventListener("paste", () => { pastes++; mirror(); });
+addEventListener("input", mirror);
+addEventListener("focus", mirror, true);
+addEventListener("blur", mirror, true);
+addEventListener("keydown", e => {
+  if (e.key === "6" || e.key === "7") {
+    e.preventDefault();
+    performance.mark(e.key === "6" ? "PasteBefore" : "PasteAfter");
+  }
+  if (e.key === "4" || e.key === "5") {
+    e.preventDefault();
+    performance.mark(e.key === "4" ? "ProbeBefore" : "ProbeAfter");
+  }
+  if (e.key === "3") {
+    e.preventDefault();
+    document.querySelector("p").textContent = "Update " + (++live);
+    mirror();
+  }
+  if (e.key === "1" || e.key === "2") {
+    e.preventDefault();
+    select(+(e.key === "2"));
+  }
+}, true);
+select(0);
+setInterval(mirror, 150);
+</script>

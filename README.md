@@ -1,46 +1,42 @@
-# Windows 2025 桌面探针
+# Win32 桌面实验
 
-在一次性 Windows x64 机器上编译一个通用探针，先查发布包的静态依赖，再用真实 Win32 API 做四组实验。只使用自建窗口、合成按键和临时测试数据。无需仓库密钥。
+仅在一次性、无私人资料的 Windows x64 交互桌面运行。实验会切换前台、注入带标记的合成输入、操作剪贴板、创建一次性本地测试凭据、切换键盘布局并请求全屏。不要在日用桌面运行。没有远程桌面入口。手动会话诊断只读系统版本、架构及交互状态。
 
-**先看边界。** [windows-2025 镜像](https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md) 是 Windows Server 2025。它与 Windows 11 24H2 同属 26100 构建系列，桌面外壳、输入法和会话条件可能不同。以报告里的实际 OS 和镜像版本为准。运行器能启动进程，仍有可能拿不到输入桌面、前台或插入光标。此时报告为 `BLOCKED`，任务返回失败。
+## 本次改动与复核入口
 
-## 费用与隐私
+- 用 `DuplicateTokenEx`、`SetTokenInformation` 和 `CreateRestrictedToken` 准备 Medium 主令牌，通过 `CreateProcessWithTokenW` 启动。仅当启动报 1314 时，尝试临时启用调用方已有的模拟权限，随后还原。两端只复制本次所需的匿名管道端点。
+- 父进程读取自身与子进程令牌，子进程读取自身及靶窗所属进程的令牌。要求子进程 RID 8192、父进程 RID 12288，保留同级输入对照及原有跨级验证。降低完整性并禁用多余权限不等于换成独立的普通用户账户。
+- 保留七项基础验收，新增 K1–K12 观测。只把本次生成的三个报告交给现有流水线。浏览器测试使用合成的本地 HTML、一次性用户目录和真实可见窗口。浏览器按机器级注册及系统文件发布方匹配，报告只保留角色、版本号、可执行文件哈希和进程信息。默认浏览器设置不变。
+- `scripts/run-probes.ps1` 是验证入口。现有推送或手动工作流在 `windows-2025` 上执行检查、测试及静态构建，随后以独立进程执行各组。每个基础项限时 30 秒，浏览器限时 90 秒，其余探针限时 30 或 45 秒。即使构建或前提失败也尝试写出报告。运行取消或整机超时可能没有产物。
 
-- [GitHub 标准托管运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)在公开仓免费且不限分钟。私有仓依赖账号的剩余额度。缓存、Artifact 及其他共享存储有各自的[计费规则](https://docs.github.com/en/billing/concepts/product-billing/github-actions)。这里使用标准机、短期报告、无付费服务。要严格控制支出，先查看账号用量和预算，确认超额会停用付费使用。YAML 不能替账号保证零账单。
-- 公开仓的源文件、日志和报告可被他人看到。只允许独立的通用验证仓。不要放入产品、账号资料、私有依赖或本机数据。示例命令只建空仓，不上传任何本地文件。禁止上传的环境应停留在本地检查阶段。
-- 自动任务仅有仓库读取权限，签出后不保留凭据。缓存为该次云机获取的 Rust 工具链、公共依赖索引和下载包。报告只上传 JSON 和 Markdown，不上传可执行文件、屏幕、原剪贴板、凭据内容或用户按键。
+在本机可用 `cargo test --workspace --lib --locked` 验证纯逻辑，用 `pwsh -NoProfile -File scripts/test-kernel.ps1` 与 `pwsh -NoProfile -File scripts/check-dependencies.ps1 -SelfTest` 验证判定器。已安装目标库时可执行 `cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc`。这些检查不能代替交互桌面运行。
 
-## 从空仓到报告
+## 读报告
 
-以下命令在已登录 GitHub CLI 的终端使用。将 `OWNER` 换成自己的账号或组织。按需二选一建空仓，每种只需一条命令。
+先核对工作流产物中三个文件的提交、运行号、尝试次数、镜像、系统版本和二进制 SHA-256。报告保留一天。构建产物在实验前后复核哈希。
 
-```sh
-gh repo create OWNER/win-probe-lab --public
-# 或者
-gh repo create OWNER/win-probe-lab --private
-```
+| 文件 | 内容 |
+|---|---|
+| `report.md` | K1–K12 结果表和基础检查表 |
+| `report.json` | 七项基础门禁、完整性验证、构建与运行元数据 |
+| `kernel-facts.json` | `context` 中的权限及目标身份、`facts.K1` 到 `facts.K12` 的原始数值与子项状态 |
 
-空仓没有工作流。以下步骤假定远端默认分支已经通过获准的方式具备本项目完整结构，包括隐藏的 `.github`、两个 Cargo 清单、`Cargo.lock`、`crates` 和 `scripts`。检查仓库 Settings → Actions 已允许官方 Actions。每次 push 自动运行，同一分支有更新会取消旧任务。也可在 Actions → Windows 2025 probes → Run workflow 手动运行。手动触发要求[默认分支已有工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。
+`PASS` 表示明确断言满足，`MEASURED` 表示记录了现象，允许收到零个消息。`BLOCKED` 表示缺少可测条件或缺少能支持结论的信号，`FAIL` 表示断言失败或执行异常。基础项、完整性门禁或主要实验失败会使任务失败。可选项缺失仍在各子项中标注，门禁通过不代表所有子项通过。
 
-```sh
-REPO=OWNER/win-probe-lab
-gh workflow run win2025-probe-ci.yml -R "$REPO"
-gh run list -R "$REPO" --workflow win2025-probe-ci.yml --limit 5 --json databaseId,headSha,status,conclusion,createdAt
-```
-
-按提交和时间选中目标 `databaseId`，换掉下面的数字。失败时也继续执行下载命令。报告保留 1 天，重跑时按 `attempt` 区分。
-
-```sh
-RUN=123456789
-gh run watch "$RUN" -R "$REPO"
-ATTEMPT=$(gh run view "$RUN" -R "$REPO" --json attempt --jq .attempt)
-OUT="reports/$RUN-$ATTEMPT"
-gh run download "$RUN" -R "$REPO" -n "win2025-probes-$RUN-$ATTEMPT" -D "$OUT"
-cat "$OUT/report.md"
-python3 -m json.tool "$OUT/report.json"
-```
-
-在网页 Summary 可直接读简报。先核对 `commit`、`run`、`attempt`、`image_version`、`binary_sha256`，再看 `checks` 中各行的 `status` 和 `data`。生成报告前后复核同一 EXE 的 SHA-256。只有全部行均为 `PASS` 才算这次云机通过。构建、DLL、静态编解码器或桌面前提不满足时，后续标为 `BLOCKED`。单组失败会继续运行其余独立组。每组独立进程最多 30 秒。取消、整机超时或签出失败可能没有报告，可用 `gh run view "$RUN" -R "$REPO" --log-failed` 查日志。
+| 实验 | 观察与限制 |
+|---|---|
+| K1 | High 前台输入三对 F15，记录靶框、低级钩子、异步高位状态转换和原始输入的按下/抬起计数。High 同时注册钩子与原始输入作为对照。合成事件不能证明物理键盘行为。 |
+| K2 | Medium 注册 F19，High 实际注入一对按键。仅注册成功且注入完整时判定是否收到匹配的 WM_HOTKEY。 |
+| K3 | 监听器就绪后，将前台从另一窗口切至指定 High 窗口，按句柄统计前台事件和外壳激活消息。 |
+| K4 | 验证分层窗样式、覆盖范围、Z 序和命中坐标。十次点击逐次检查前台、焦点和插入光标，检查中途失焦计数。 |
+| K5 | Medium 延迟提供 Unicode 文本。High 用具名窗口打开并验证内容，记录呈现回调内可见的打开者 PID 和还原结果。 |
+| K6 | 真实 Ctrl+V，标题镜像核对文本和页面粘贴次数，记录顶层窗、焦点窗、呈现时打开者及父进程。分别记录呈现间隔、轮询观察到的打开间隔和可选的浏览器格式读取指标。重复读取可命中缓存，轮询可漏掉极短的打开，无法据此计算系统 API 总调用数。 |
+| K7 | 先用 PM_NOREMOVE 确认真实输入包。等待跨线程 WM_NULL 回执期间只处理同步发送消息，复查同一待取包与空文本，再排空队列验证字符。该受控反例用于检验完成栅栏。 |
+| K8 | Medium 仅查询焦点元素的 IsPassword、ControlType、BoundingRectangle。比较页面另一处实时区域事件，统计未查询的 High 对照窗 WM_GETOBJECT。仅在页面标记之间提取本地跟踪中的浏览器进程模式变化，证据不足时保留 BLOCKED。可选编辑器仅统计新建测试目录中的明确优化信号。 |
+| K9 | 原生 EDIT、textarea、contenteditable 各用 32、80、160、320 个不同的 BMP 单元，按档一次 SendInput。分别记录注入耗时、首次精确回读、缺失、额外和乱序。跨级发送为零单列。 |
+| K10 | 4K DIB 的 33,177,600 字节像素加 40 字节头，快照与还原逐字节和 SHA-256 双重核验。STA 分别记录 OLE、WPF、可选文档及表格程序格式编号、DataObject 和 Flush 返回值。外部所有者与本进程 Flush 区分记录。区域截图仅在空剪贴板和空白测试面板上试验，保留格式编号，枚举本身不能区分合成来源。 |
+| K11 | 仅在实际活动布局匹配 00000411 或 00000412 时注入扫描码 3A 与 E0 38。记录原始 vkCode、scanCode、flags 和抬起配对，最后检查布局与 Caps 状态。 |
+| K12 | 分别记录无边框、真实交换链独占和浏览器 F11 时的通知状态。核对屏幕覆盖、F11 前后边界和独占状态。缺少图形能力时单独报告。 |
 
 ## 验收门槛
 
@@ -54,14 +50,6 @@ python3 -m json.tool "$OUT/report.json"
 | 3 · privacy | ES_PASSWORD 和 UIA IsPassword 均识别正确，密码框 1/1 拒绝，普通框 1/1 放行。进程名测试黑名单和标题分别能单独拦截。每次属性查询严格小于 180 ms。中英日葡及表情按 UTF-16 完整回读，密码框保持空白。临时通用凭据由子进程比对，删除后复读必须得到 ERROR_NOT_FOUND。 |
 | 4 · clipboard | 对前台进程读取 TokenIntegrityLevel 共 100 次，RID 一致，每次耗时均小于 50 ms，报告 P95 与最大值。文本写入后能回读和还原。另一次独立写入改变序列号后，过期还原必须被拒，新内容保持不变，最终恢复实验前状态。 |
 
-## 这些结果能说明什么
+## 证据边界
 
-- `windows` 用于 COM 和 UIA，`windows-sys` 用于 Win32 回调及原始句柄。纯判断在 `policy.rs`。热键只处理带本探针标记的注入事件。[VkKeyScanExW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-vkkeyscanexw) 的 Ctrl+Alt 映射是 AltGr 线索。自动策略保护这类布局，受控测试另外强制验证单键路径。菜单与开始菜单防误触以命令、按键顺序和失焦事件为证据，未做画面识别。
-- [UIA 在独立 MTA 线程运行](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-threading)。建连单独限时 5 秒，属性请求含元素定位，175 ms 开始超时保护，异常或超时停止输入。100% 仅针对本次样本。凭据使用唯一名称和会话级持久性，删除验证限于凭据 API 可见性。
-- [SendInput 受 UIPI 限制](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)。此处验证完整性读取和同级窗口输入，不覆盖管理员窗口注入、真实 IME 或浏览器。剪贴板只接受空或纯文本，遇到富文本、图片等会停止。空剪贴板先建立合成原文，结束恢复为空。每次还原在锁内比对[剪贴板序列号](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber)，外部改动优先保留。
-- [dumpbin /dependents](https://learn.microsoft.com/en-us/cpp/build/reference/dependents?view=msvc-170) 核对这个 EXE 声明的依赖，不覆盖任意运行时代码加载或其他产品的安装包。新增系统导入先确认来源，再按名称更新脚本。可用 `pwsh -NoProfile -File scripts/check-dependencies.ps1 -SelfTest` 单独测解析器。
-- 自动实测只适用于一次性隔离会话，会操作鼠标、热键、剪贴板和临时凭据。不要在日常桌面设置 `WIN_PROBE_DISPOSABLE=1`。只在 Windows 云机编译并运行该探针。
-
-## 手动桌面诊断
-
-`gh workflow run win2025-interactive-debug.yml -R "$REPO"` 只输出 OS、架构和会话信息，通常立即结束，30 分钟是强制上限。结束后托管 VM 回收。[GitHub 条款](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features)禁止用 Actions 提供远程桌面。此工作流不启动远程登录、不安装隧道。需要人眼检查 Chrome 或动画时，使用独立于 Actions 的自有隔离机，按文件注释限制访问和撤销授权。独立机的成本和资源清理不在本工作流内。
+一次性实验仅证明相应运行环境中的观测。不同桌面外壳、输入法、会话、显示驱动和浏览器版本可能改变结果。原剪贴板只接受空或纯文本，遇到其他格式会保留并停止相应试验。检查器仅枚举允许的系统导入与 API Set。报告不包含原始剪贴板、截图、按键流、应用路径、窗口标题或浏览器跟踪文件。

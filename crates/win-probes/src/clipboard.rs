@@ -241,17 +241,14 @@ impl Drop for Trial {
     }
 }
 
-fn image() -> Snapshot {
-    // BITMAPINFOHEADER + tightly packed 32-bit BI_RGB pixels, exactly 10 MiB.
-    const WIDTH: u32 = 2190;
-    const HEIGHT: u32 = 1197;
-    const PIXELS: u32 = WIDTH * HEIGHT * 4;
-    const _: () = assert!(40 + PIXELS as usize == DIB_BYTES);
-    let mut data = vec![0u8; DIB_BYTES];
+fn make_image(width: u32, height: u32) -> Snapshot {
+    let pixels_len = width * height * 4;
+    let mut data = vec![0u8; 40 + pixels_len as usize];
     let (header, pixels) = data.as_chunks_mut::<4>().0.split_at_mut(10);
-    for (chunk, value) in header
-        .iter_mut()
-        .zip([40u32, WIDTH, HEIGHT, (32 << 16) | 1, 0, PIXELS])
+    for (chunk, value) in
+        header
+            .iter_mut()
+            .zip([40u32, width, height, (32 << 16) | 1, 0, pixels_len])
     {
         chunk.copy_from_slice(&value.to_le_bytes());
     }
@@ -314,7 +311,7 @@ unsafe fn paste_and_fence(host: &Host, trial: &Trial, expected: &[u16]) -> Resul
 }
 
 unsafe fn image_trial(host: &Host, trial: &mut Trial, transcript: &Snapshot) -> Result<Value> {
-    let fixture = image();
+    let fixture = make_image(2190, 1197);
     trial.write(trial.acquire()?, &fixture)?;
     let saved = trial.read()?;
     ensure!(saved == fixture, "initial DIB mismatch");
@@ -436,5 +433,84 @@ pub unsafe fn run(host: &Host) -> Result<Value> {
     Ok(
         json!({"integrity_rid":rid,"samples":times.len(),"max_ms":max.as_secs_f64()*1000.0,
         "p95_ms":times[94].as_secs_f64()*1000.0,"clipboard":clip}),
+    )
+}
+
+pub const PASTE: &str = "Sample314159";
+pub struct Delayed(Trial);
+impl Delayed {
+    pub unsafe fn begin(hwnd: HWND) -> Result<Self> {
+        let mut trial = Trial::begin(hwnd)?;
+        let lock = trial.acquire()?;
+        ensure!(EmptyClipboard() != 0, "clear delayed");
+        trial.dirty = true;
+        let result = (|| -> Result<()> {
+            for (id, (_, value)) in trial.ids.into_iter().zip(FLAGS) {
+                lock.set(id, &value.to_le_bytes())?;
+            }
+            SetClipboardData(UNICODE, null_mut());
+            ensure!(
+                IsClipboardFormatAvailable(UNICODE) != 0 && GetClipboardOwner() == hwnd,
+                "delayed format"
+            );
+            Ok(())
+        })();
+        drop(lock);
+        trial.owned = GetClipboardSequenceNumber();
+        result?;
+        Ok(Self(trial))
+    }
+    pub unsafe fn finish(mut self) -> Result<()> {
+        // Rendering can advance the sequence without transferring ownership.
+        let lock = Lock::open(self.0.root)?;
+        ensure!(
+            GetClipboardOwner() == self.0.root,
+            "external writer retained"
+        );
+        self.0.owned = GetClipboardSequenceNumber();
+        drop(lock);
+        self.0.finish()
+    }
+}
+
+pub unsafe fn render() -> bool {
+    // The reader holds the lock during WM_RENDERFORMAT.
+    let text = wide(PASTE);
+    let lock = std::mem::ManuallyDrop::new(Lock);
+    lock.set(
+        UNICODE,
+        std::slice::from_raw_parts(text.as_ptr().cast(), text.len() * 2),
+    )
+    .is_ok()
+}
+
+pub unsafe fn read_delayed(host: &Host, owner: HWND) -> Result<bool> {
+    let lock = Lock::open(host.root)?;
+    ensure!(GetClipboardOwner() == owner, "unexpected owner");
+    let expected = wide(PASTE);
+    let bytes = lock.bytes(UNICODE, expected.len() * 2)?;
+    Ok(bytes == std::slice::from_raw_parts(expected.as_ptr().cast::<u8>(), expected.len() * 2))
+}
+
+pub unsafe fn large_dib(host: &Host) -> Result<Value> {
+    const BYTES: usize = 40 + 3840 * 2160 * 4;
+    let mut trial = Trial::begin(host.root)?;
+    let fixture = make_image(3840, 2160);
+    trial.write(trial.acquire()?, &fixture)?;
+    let read = |trial: &Trial| -> Result<Snapshot> {
+        Ok(Snapshot::Dib(trial.acquire()?.bytes(DIB, BYTES)?))
+    };
+    let saved = read(&trial)?;
+    ensure!(saved == fixture, "4K snapshot mismatch");
+    let before = sha256(&saved)?;
+    trial.write(trial.acquire()?, &Snapshot::Temporary(wide(PASTE)))?;
+    ensure!(trial.restore(trial.owned, &saved)?, "4K restore ownership");
+    let restored = read(&trial)?;
+    let after = sha256(&restored)?;
+    let equal = saved == restored && before == after;
+    trial.finish()?;
+    Ok(
+        json!({"status":if equal{"PASS"}else{"FAIL"},"width":3840,"height":2160,"pixel_bytes":BYTES-40,
+        "dib_bytes":BYTES,"sha256_before":before,"sha256_after":after,"byte_equal":equal}),
     )
 }

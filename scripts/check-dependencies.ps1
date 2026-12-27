@@ -9,7 +9,7 @@ function Test-Imports([string[]]$Lines) {
     # Match the complete English /dependents sections including delay loads.
     $allowed = @(
         'advapi32.dll', 'bcrypt.dll', 'bcryptprimitives.dll', 'comctl32.dll',
-        'comdlg32.dll', 'crypt32.dll', 'dbghelp.dll', 'dwmapi.dll', 'gdi32.dll',
+        'd3d11.dll', 'dxgi.dll', 'comdlg32.dll', 'crypt32.dll', 'dbghelp.dll', 'dwmapi.dll', 'gdi32.dll',
         'gdiplus.dll', 'imm32.dll', 'iphlpapi.dll', 'kernel32.dll', 'kernelbase.dll',
         'mswsock.dll', 'ncrypt.dll', 'ntdll.dll', 'ole32.dll', 'oleaut32.dll',
         'powrprof.dll', 'propsys.dll', 'psapi.dll', 'rpcrt4.dll', 'secur32.dll',
