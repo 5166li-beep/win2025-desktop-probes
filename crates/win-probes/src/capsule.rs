@@ -1,0 +1,222 @@
+use crate::desktop::*;
+use anyhow::{ensure, Result};
+use serde_json::{json, Value};
+use std::{cell::Cell, ptr::null_mut};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Gdi::*, GdiPlus as gp},
+    System::{LibraryLoader::GetModuleHandleW, ProcessStatus::*, Threading::GetCurrentProcess},
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+thread_local! {
+    static DOWN:Cell<u32>=const{Cell::new(0)};
+    static UP:Cell<u32>=const{Cell::new(0)};
+    static MOUSE_ACTIVATE:Cell<u32>=const{Cell::new(0)};
+}
+const POS: POINT = POINT { x: 120, y: 145 };
+const SIZE_PX: SIZE = SIZE { cx: 200, cy: 56 };
+unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        MOUSE_ACTIVATE.set(MOUSE_ACTIVATE.get() + 1);
+        return MA_NOACTIVATE as isize;
+    }
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP) && GetMessageExtraInfo() as usize == TAG {
+        let x = (l & 65535) as i32;
+        let y = ((l >> 16) & 65535) as i32;
+        if (x - 172).abs() <= 14 && (y - 28).abs() <= 14 {
+            let count = if msg == WM_LBUTTONDOWN { &DOWN } else { &UP };
+            count.set(count.get() + 1);
+        }
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, w, l)
+}
+
+struct Cleanup<F: Fn()>(F);
+impl<F: Fn()> Drop for Cleanup<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
+unsafe fn render(hwnd: HWND) -> Result<()> {
+    let mut token = 0;
+    let startup = gp::GdiplusStartupInput {
+        GdiplusVersion: 1,
+        ..Default::default()
+    };
+    ensure!(
+        gp::GdiplusStartup(&mut token, &startup, null_mut()) == gp::Ok,
+        "GDI+ startup"
+    );
+    let _shutdown = Cleanup(|| {
+        gp::GdiplusShutdown(token);
+    });
+    let screen = GetDC(null_mut());
+    ensure!(!screen.is_null(), "screen DC");
+    let _release = Cleanup(|| {
+        ReleaseDC(null_mut(), screen);
+    });
+    let dc = CreateCompatibleDC(screen);
+    ensure!(!dc.is_null(), "memory DC");
+    let _dc = Cleanup(|| {
+        DeleteDC(dc);
+    });
+    let bmp = CreateCompatibleBitmap(screen, SIZE_PX.cx, SIZE_PX.cy);
+    ensure!(!bmp.is_null(), "bitmap");
+    let _bmp = Cleanup(|| {
+        DeleteObject(bmp);
+    });
+    let saved = SelectObject(dc, bmp);
+    ensure!(!saved.is_null(), "bitmap selection");
+    let _restore = Cleanup(|| {
+        SelectObject(dc, saved);
+    });
+    {
+        let mut g = null_mut();
+        ensure!(
+            gp::GdipCreateFromHDC(dc, &mut g) == gp::Ok,
+            "offscreen graphics"
+        );
+        let _graphics = Cleanup(|| {
+            gp::GdipDeleteGraphics(g);
+        });
+        let (mut body, mut button) = (null_mut(), null_mut());
+        ensure!(
+            gp::GdipCreateSolidFill(0xff163047, &mut body) == 0,
+            "body brush"
+        );
+        let _body = Cleanup(|| {
+            gp::GdipDeleteBrush(body.cast());
+        });
+        ensure!(
+            gp::GdipCreateSolidFill(0xff47e6bf, &mut button) == 0,
+            "button brush"
+        );
+        let _button = Cleanup(|| {
+            gp::GdipDeleteBrush(button.cast());
+        });
+        ensure!(
+            gp::GdipGraphicsClear(g, 0xff000000) == 0
+                && gp::GdipFillEllipseI(g, body.cast(), 0, 0, 56, 56) == 0
+                && gp::GdipFillRectangleI(g, body.cast(), 28, 0, 144, 56) == 0
+                && gp::GdipFillEllipseI(g, body.cast(), 144, 0, 56, 56) == 0
+                && gp::GdipFillEllipseI(g, button.cast(), 156, 12, 32, 32) == 0,
+            "capsule drawing"
+        );
+    }
+    ensure!(
+        UpdateLayeredWindow(
+            hwnd,
+            screen,
+            &POS,
+            &SIZE_PX,
+            dc,
+            &POINT::default(),
+            0,
+            null_mut(),
+            ULW_COLORKEY
+        ) != 0,
+        "UpdateLayeredWindow"
+    );
+    Ok(())
+}
+
+fn mouse(flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: flags,
+                dwExtraInfo: TAG,
+                ..Default::default()
+            },
+        },
+    }
+}
+pub unsafe fn run(host: &Host) -> Result<Value> {
+    let before = host.focused()?;
+    let instance = GetModuleHandleW(null_mut());
+    let name = wide("ProbeCapsule");
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window),
+        hInstance: instance,
+        lpszClassName: name.as_ptr(),
+        ..Default::default()
+    };
+    ensure!(RegisterClassW(&class) != 0, "capsule class");
+    let flags = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    let hwnd = CreateWindowExW(
+        flags,
+        name.as_ptr(),
+        name.as_ptr(),
+        WS_POPUP,
+        POS.x,
+        POS.y,
+        SIZE_PX.cx,
+        SIZE_PX.cy,
+        null_mut(),
+        null_mut(),
+        instance,
+        null_mut(),
+    );
+    ensure!(!hwnd.is_null(), "capsule window");
+    let _window = Cleanup(|| {
+        DestroyWindow(hwnd);
+    });
+    render(hwnd)?;
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    let mouse_msg = ((WM_LBUTTONDOWN << 16) | HTCLIENT) as isize;
+    ensure!(
+        SendMessageW(hwnd, WM_MOUSEACTIVATE, hwnd as usize, mouse_msg) == MA_NOACTIVATE as isize,
+        "WM_MOUSEACTIVATE did not return MA_NOACTIVATE"
+    );
+    MOUSE_ACTIVATE.set(0);
+    pump(80);
+    ensure!(
+        GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & flags == flags,
+        "capsule style"
+    );
+    let mut saved = POINT::default();
+    ensure!(GetCursorPos(&mut saved) != 0, "cursor snapshot");
+    let _cursor = Cleanup(|| {
+        SetCursorPos(saved.x, saved.y);
+    });
+    let pt = POINT {
+        x: POS.x + 172,
+        y: POS.y + 28,
+    };
+    ensure!(SetCursorPos(pt.x, pt.y) != 0, "cursor move");
+    pump(30);
+    let mut samples = vec![];
+    for i in 1..=10 {
+        ensure!(
+            WindowFromPoint(pt) == hwnd && host.focused()? == before,
+            "hit test or initial focus {i}"
+        );
+        inject(&[mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)])?;
+        pump(75);
+        let caret = host.focused()?;
+        ensure!(
+            DOWN.get() == i && UP.get() == i && losses() == 0 && before == caret,
+            "click {i}: down {}, up {}, focus losses {}",
+            DOWN.get(),
+            UP.get(),
+            losses()
+        );
+        samples.push(json!({"click":i,"foreground":GetForegroundWindow() as usize,"focus":GetFocus() as usize,"caret":caret}));
+    }
+    let mut mem = PROCESS_MEMORY_COUNTERS::default();
+    let cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    mem.cb = cb;
+    ensure!(
+        GetProcessMemoryInfo(GetCurrentProcess(), &mut mem, cb) != 0 && mem.WorkingSetSize > 0,
+        "RSS"
+    );
+    Ok(
+        json!({"clicks":UP.get(),"mouse_activate":MOUSE_ACTIVATE.get(),"losses":losses(),
+        "editor":host.root as usize,"edit":host.edit as usize,"initial_caret":before,
+        "samples":samples,"rss_mb":mem.WorkingSetSize as f64/1_000_000.0}),
+    )
+}

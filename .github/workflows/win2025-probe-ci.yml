@@ -1,0 +1,88 @@
+name: Windows 2025 probes
+
+"on":
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win-probes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: 1.93.1-x86_64-pc-windows-msvc
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Isolate Rust caches
+        run: |
+          "RUSTUP_HOME=$env:RUNNER_TEMP\probe-rustup" >> $env:GITHUB_ENV
+          "CARGO_HOME=$env:RUNNER_TEMP\probe-cargo" >> $env:GITHUB_ENV
+
+      - name: Cache MSVC Rust toolchain and public crates
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ runner.temp }}\probe-rustup\toolchains
+            ${{ runner.temp }}\probe-cargo\registry\cache
+            ${{ runner.temp }}\probe-cargo\registry\index
+          key: probes-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Prepare MSVC and Rust
+        run: |
+          if ($env:RUNNER_ARCH -ne 'X64') { throw 'x64 required' }
+          if (!(Test-Path "$env:RUSTUP_HOME\toolchains\$env:RUSTUP_TOOLCHAIN\bin\rustc.exe")) {
+            rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+            if ($LASTEXITCODE) { throw 'rustup failed' }
+          }
+          rustc -vV
+          if ($LASTEXITCODE) { throw 'rustc missing' }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC x64 tools not installed' }
+          "VS_ROOT=$vs" >> $env:GITHUB_ENV
+
+      - name: Check, test and build static release
+        id: build
+        run: |
+          Import-Module "$env:VS_ROOT\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $env:VS_ROOT -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          (Get-Command dumpbin.exe -ErrorAction Stop).Source | Split-Path | Add-Content $env:GITHUB_PATH
+          Get-Command cmake.exe, cl.exe, link.exe -ErrorAction Stop
+          cargo check --workspace --all-targets --locked
+          if ($LASTEXITCODE) { throw 'cargo check failed' }
+          cargo test --workspace --locked
+          if ($LASTEXITCODE) { throw 'cargo test failed' }
+          cargo build --workspace --release --features static-opus --locked
+          if ($LASTEXITCODE) { throw 'cargo build failed' }
+
+      - name: Gate imports and run desktop probes
+        if: ${{ !cancelled() }}
+        env:
+          BUILD_RESULT: ${{ steps.build.outcome }}
+        run: ./scripts/run-probes.ps1 -BuildStatus $env:BUILD_RESULT
+
+      - name: Publish acceptance evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: win2025-probes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            reports/report.json
+            reports/report.md
+          if-no-files-found: error
+          retention-days: 1
