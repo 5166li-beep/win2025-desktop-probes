@@ -149,21 +149,22 @@ impl Trial {
             dirty: false,
         };
         if trial.original.is_none() {
-            trial.write(&lock, &Some(wide("original 🧪")))?;
+            trial.write(lock, &Some(wide("original 🧪")))?;
         } else {
+            drop(lock);
             trial.owned = GetClipboardSequenceNumber();
         }
         Ok(trial)
     }
-    unsafe fn write(&mut self, lock: &Lock, text: &Snapshot) -> Result<()> {
+    unsafe fn write(&mut self, lock: Lock, text: &Snapshot) -> Result<()> {
         let result = lock.put(text);
-        self.owned = GetClipboardSequenceNumber();
         self.dirty = true;
         result?;
-        ensure!(
-            self.owned != 0 && lock.text()? == *text,
-            "clipboard round trip"
-        );
+        ensure!(lock.text()? == *text, "clipboard round trip");
+        // CloseClipboard() finalizes synthesized formats and bumps the sequence number.
+        drop(lock);
+        self.owned = GetClipboardSequenceNumber();
+        ensure!(self.owned != 0, "clipboard sequence number zero");
         Ok(())
     }
     unsafe fn acquire(&self) -> Result<Lock> {
@@ -181,7 +182,7 @@ impl Trial {
         if !can_restore(expected, now) {
             return Ok(false);
         }
-        self.write(&lock, text)?;
+        self.write(lock, text)?;
         Ok(true)
     }
     unsafe fn finish(&mut self) -> Result<()> {
@@ -211,7 +212,7 @@ unsafe fn exercise(root: HWND) -> Result<Value> {
     let baseline = trial.acquire()?.text()?;
     let transcript = Some(wide("transcript 测试"));
     let simulated = Some(wide("separate edit"));
-    trial.write(&trial.acquire()?, &transcript)?;
+    trial.write(trial.acquire()?, &transcript)?;
     let seq = trial.owned;
     pump(60);
     ensure!(
@@ -222,10 +223,10 @@ unsafe fn exercise(root: HWND) -> Result<Value> {
         trial.restore(seq, &baseline)? && trial.acquire()?.text()? == baseline,
         "restore mismatch"
     );
-    trial.write(&trial.acquire()?, &transcript)?;
+    trial.write(trial.acquire()?, &transcript)?;
     let stale = trial.owned;
     // A separate open/write/close cycle simulates a user copy. Track its sequence for cleanup.
-    trial.write(&trial.acquire()?, &simulated)?;
+    trial.write(trial.acquire()?, &simulated)?;
     let changed = trial.owned;
     ensure!(
         changed != stale
