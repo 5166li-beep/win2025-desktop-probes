@@ -81,6 +81,38 @@ impl Keys {
     }
 }
 
+// The JIS Eisu key shares scan 0x3A with Caps Lock on other layouts.
+// VK_OEM_ATTN / VK_DBE_ALPHANUMERIC and VK_HANGUL / VK_KANA are IME keys.
+pub fn ime_reserved(lang_id: u16, vk: u16, scan: u32) -> bool {
+    matches!(vk, 0xf0 | 0x15) || (lang_id & 0x03ff == 0x11 && scan == 0x3a)
+}
+
+/// One guard per hands-free tap. Only fresh ordinary key downs count.
+#[derive(Default)]
+pub enum PostTapGuard {
+    #[default]
+    Armed,
+    OneKey,
+    Closed,
+}
+impl PostTapGuard {
+    pub fn cancel(&mut self, elapsed_ms: u64, ordinary_down: bool, speech: bool) -> bool {
+        if speech || elapsed_ms > 350 {
+            *self = Self::Closed;
+        } else if ordinary_down {
+            match self {
+                Self::Armed => *self = Self::OneKey,
+                Self::OneKey => {
+                    *self = Self::Closed;
+                    return true;
+                }
+                Self::Closed => {}
+            }
+        }
+        false
+    }
+}
+
 pub fn altgr_mapping(vk: i16) -> bool {
     vk != -1 && (vk >> 8) & 6 == 6
 }
@@ -115,6 +147,30 @@ pub fn can_restore(owned: u32, now: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Action::*, Key::*, *};
+    #[test]
+    fn post_tap_typing_burst() {
+        let mut guard = PostTapGuard::default();
+        assert!(!guard.cancel(0, true, false));
+        assert!(!guard.cancel(200, false, false)); // modifier, release or repeat
+        assert!(guard.cancel(350, true, false));
+        assert!(!guard.cancel(350, true, false)); // only once
+        let mut late = PostTapGuard::default();
+        assert!(!late.cancel(100, true, false));
+        assert!(!late.cancel(351, true, false));
+        let mut voiced = PostTapGuard::default();
+        assert!(!voiced.cancel(10, true, false));
+        assert!(!voiced.cancel(20, false, true));
+        assert!(!voiced.cancel(30, true, false));
+        assert!(!voiced.cancel(40, true, false));
+    }
+    #[test]
+    fn ime_keys_pass_through() {
+        assert!(ime_reserved(0x0411, 0x14, 0x3a)); // JIS reported as Caps
+        assert!(ime_reserved(0x0411, 0xf0, 0));
+        assert!(ime_reserved(0x0412, 0x15, 0x72));
+        assert!(!ime_reserved(0x0409, 0x14, 0x3a));
+        assert!(!ime_reserved(0x0411, 0xa5, 0x38));
+    }
     #[test]
     fn layouts() {
         assert!(!altgr_mapping(-1));

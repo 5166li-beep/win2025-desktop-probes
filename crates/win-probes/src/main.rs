@@ -2,8 +2,9 @@ mod capsule;
 mod clipboard;
 mod desktop;
 mod hotkeys;
-mod policy;
+pub mod policy;
 mod privacy;
+mod uipi;
 
 use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
@@ -39,6 +40,9 @@ fn run() -> Result<Value> {
         if mode == "read-fixture" {
             return privacy::read_fixture();
         }
+        if mode == "uipi-child" {
+            return uipi::child();
+        }
         let host = desktop::Host::open()?;
         match mode.as_str() {
             "desktop" => Ok(json!({"input_desktop":true,"foreground":true,"edit_caret":true})),
@@ -46,6 +50,7 @@ fn run() -> Result<Value> {
             "capsule" => capsule::run(&host),
             "privacy" => privacy::run(&host),
             "clipboard" => clipboard::run(&host),
+            "uipi" => uipi::run(&host),
             _ => bail!("unknown probe"),
         }
     }

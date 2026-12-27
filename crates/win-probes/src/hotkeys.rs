@@ -75,6 +75,11 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let event = &*(l as *const KBDLLHOOKSTRUCT);
         if event.dwExtraInfo == TAG
             && event.flags & LLKHF_INJECTED != 0
+            && !ime_reserved(
+                GetKeyboardLayout(0) as u16,
+                event.vkCode as u16,
+                event.scanCode,
+            )
             && TRACE
                 .with_borrow_mut(|t| t.observe(event.vkCode as u16, event.flags & LLKHF_UP == 0))
         {

@@ -1,7 +1,11 @@
 use crate::desktop::*;
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
-use std::{cell::Cell, ptr::null_mut};
+use std::{
+    cell::Cell,
+    ptr::null_mut,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Gdi::*, GdiPlus as gp},
@@ -40,7 +44,22 @@ impl<F: Fn()> Drop for Cleanup<F> {
     }
 }
 
-unsafe fn render(hwnd: HWND) -> Result<()> {
+unsafe fn rss_mb() -> Result<f64> {
+    let mut mem = PROCESS_MEMORY_COUNTERS::default();
+    let cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    mem.cb = cb;
+    ensure!(
+        GetProcessMemoryInfo(GetCurrentProcess(), &mut mem, cb) != 0 && mem.WorkingSetSize > 0,
+        "RSS"
+    );
+    Ok(mem.WorkingSetSize as f64 / 1_000_000.0)
+}
+
+const FRAMES: usize = 100;
+
+unsafe fn render(hwnd: HWND) -> Result<(f64, f64)> {
+    let mut times = [Duration::ZERO; FRAMES];
+    let working_set;
     let mut token = 0;
     let startup = gp::GdiplusStartupInput {
         GdiplusVersion: 1,
@@ -97,14 +116,21 @@ unsafe fn render(hwnd: HWND) -> Result<()> {
         let _button = Cleanup(|| {
             gp::GdipDeleteBrush(button.cast());
         });
-        ensure!(
-            gp::GdipGraphicsClear(g, 0xff000000) == 0
-                && gp::GdipFillEllipseI(g, body.cast(), 0, 0, 56, 56) == 0
-                && gp::GdipFillRectangleI(g, body.cast(), 28, 0, 144, 56) == 0
-                && gp::GdipFillEllipseI(g, body.cast(), 144, 0, 56, 56) == 0
-                && gp::GdipFillEllipseI(g, button.cast(), 156, 12, 32, 32) == 0,
-            "capsule drawing"
-        );
+        // Time offscreen drawing through synchronous completion, excluding setup/presentation.
+        for elapsed in &mut times {
+            let start = Instant::now();
+            ensure!(
+                gp::GdipGraphicsClear(g, 0xff000000) == 0
+                    && gp::GdipFillEllipseI(g, body.cast(), 0, 0, 56, 56) == 0
+                    && gp::GdipFillRectangleI(g, body.cast(), 28, 0, 144, 56) == 0
+                    && gp::GdipFillEllipseI(g, body.cast(), 144, 0, 56, 56) == 0
+                    && gp::GdipFillEllipseI(g, button.cast(), 156, 12, 32, 32) == 0
+                    && gp::GdipFlush(g, gp::FlushIntentionSync) == gp::Ok,
+                "capsule drawing"
+            );
+            *elapsed = start.elapsed();
+        }
+        working_set = rss_mb()?;
     }
     ensure!(
         UpdateLayeredWindow(
@@ -120,7 +146,11 @@ unsafe fn render(hwnd: HWND) -> Result<()> {
         ) != 0,
         "UpdateLayeredWindow"
     );
-    Ok(())
+    times.sort_unstable();
+    Ok((
+        times[FRAMES * 95 / 100 - 1].as_secs_f64() * 1000.0,
+        working_set,
+    ))
 }
 
 fn mouse(flags: u32) -> INPUT {
@@ -165,7 +195,7 @@ pub unsafe fn run(host: &Host) -> Result<Value> {
     let _window = Cleanup(|| {
         DestroyWindow(hwnd);
     });
-    render(hwnd)?;
+    let (draw_p95_ms, draw_rss_mb) = render(hwnd)?;
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     let mouse_msg = ((WM_LBUTTONDOWN << 16) | HTCLIENT) as isize;
     ensure!(
@@ -207,16 +237,10 @@ pub unsafe fn run(host: &Host) -> Result<Value> {
         );
         samples.push(json!({"click":i,"foreground":GetForegroundWindow() as usize,"focus":GetFocus() as usize,"caret":caret}));
     }
-    let mut mem = PROCESS_MEMORY_COUNTERS::default();
-    let cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    mem.cb = cb;
-    ensure!(
-        GetProcessMemoryInfo(GetCurrentProcess(), &mut mem, cb) != 0 && mem.WorkingSetSize > 0,
-        "RSS"
-    );
     Ok(
         json!({"clicks":UP.get(),"mouse_activate":MOUSE_ACTIVATE.get(),"losses":losses(),
         "editor":host.root as usize,"edit":host.edit as usize,"initial_caret":before,
-        "samples":samples,"rss_mb":mem.WorkingSetSize as f64/1_000_000.0}),
+        "samples":samples,"rss_mb":rss_mb()?, "draw_rss_mb":draw_rss_mb,
+        "renderer":"GDI+", "draw_samples":FRAMES, "draw_p95_ms":draw_p95_ms, "draw_under_1ms":draw_p95_ms < 1.0}),
     )
 }

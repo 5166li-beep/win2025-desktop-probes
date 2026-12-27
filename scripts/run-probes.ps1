@@ -22,7 +22,7 @@ $report = [ordered]@{
     status = 'FAIL'
     checks = $rows
 }
-$checks = @('dependencies','codec','desktop','hotkeys','capsule','privacy','clipboard')
+$checks = @('dependencies','codec','desktop','hotkeys','capsule','privacy','clipboard','uipi')
 foreach ($check in $checks) {
     $rows[$check] = [ordered]@{status='BLOCKED'; data='Prerequisite unavailable'}
 }
@@ -57,7 +57,9 @@ function Invoke-Probe([string]$Name) {
             }
             'capsule' {
                 $value.clicks -eq 10 -and $value.samples.Count -eq 10 -and
-                $value.losses -eq 0 -and $value.rss_mb -gt 0
+                $value.losses -eq 0 -and $value.rss_mb -gt 0 -and $value.draw_rss_mb -gt 0 -and
+                $value.renderer -eq 'GDI+' -and $value.draw_samples -eq 100 -and
+                $value.draw_p95_ms -gt 0 -and $value.draw_p95_ms -lt 1 -and $value.draw_under_1ms
             }
             'privacy' {
                 $value.fields.Count -eq 2 -and $value.fields[0].denied -and $value.fields[1].denied -eq $false -and
@@ -66,13 +68,31 @@ function Invoke-Probe([string]$Name) {
                 $value.credential.child_match -and $value.credential.deleted -and
                 $value.credential.read_after_delete -eq 'ERROR_NOT_FOUND'
             }
+            'uipi' {
+                $value.self_rid -eq 8192 -and $value.target_rid -eq 12288 -and
+                $value.lookup_samples -eq 100 -and $value.lookup_p95_ms -gt 0 -and $value.lookup_p95_ms -lt 0.1 -and
+                $value.foreground_hook -and $value.same_il_control -and $value.sendinput_count -eq 0 -and
+                $value.target_empty -and $value.uipi_blocked_sendinput
+            }
             'clipboard' {
+                $flags = $value.clipboard.isolation
+                $image = $value.clipboard.image
                 $value.samples -eq 100 -and $null -ne $value.max_ms -and $value.max_ms -lt 50 -and
                 $value.clipboard.restored -and $value.clipboard.stale_restore_refused -and
-                $value.clipboard.sequence_changed -and $value.clipboard.final_verified
+                $value.clipboard.sequence_changed -and $value.clipboard.final_verified -and
+                $flags.ExcludeClipboardContentFromMonitorProcessing -eq 1 -and
+                $flags.CanIncludeInClipboardHistory -eq 0 -and $flags.CanUploadToCloudClipboard -eq 0 -and
+                $image.dib_bytes -eq 10485760 -and $image.dib_sha256_before -match '^[0-9a-f]{64}$' -and
+                $image.dib_sha256_before -ceq $image.dib_sha256_after -and $image.byte_equal -and
+                $image.isolation_cleared -and $image.paste_verified -and $image.fence_ok -and
+                $image.fence_timeout_ms -eq 120 -and $image.reader_interval_ms -eq 3 -and $image.reader_reads -ge 5 -and
+                $image.reader_busy -gt 0 -and $image.reader_mean_ms -gt 0
             }
         }
-        if (!$valid) { throw "Incomplete or out-of-range evidence from $Name" }
+        if (!$valid) {
+            $rows[$Name].data = $value
+            throw "Incomplete or out-of-range evidence from $Name"
+        }
         return $value
     } finally { $process.Dispose() }
 }
@@ -116,7 +136,12 @@ try {
                 $rows[$name] = [ordered]@{status='PASS'; data=$data}
             } catch {
                 $state = if ($name -eq 'desktop') {'BLOCKED'} else {'FAIL'}
-                $rows[$name] = [ordered]@{status=$state; data=$_.Exception.Message}
+                if ($rows[$name].data -is [Collections.IDictionary]) {
+                    $rows[$name].status = $state
+                    $rows[$name]['error'] = $_.Exception.Message
+                } else {
+                    $rows[$name] = [ordered]@{status=$state; data=$_.Exception.Message}
+                }
                 if ($name -in 'dependencies','codec','desktop') { break }
             }
         }
