@@ -9,6 +9,8 @@ function Invoke-JsonProcess([string]$File, [string[]]$Parameters, [int]$Seconds,
     $start.StandardOutputEncoding = [Text.Encoding]::UTF8
     foreach ($item in $Parameters) { $start.ArgumentList.Add($item) }
     if ($Application) { $start.Environment['PROBE_BROWSER'] = $Application }
+    [void]$start.Environment.Remove('WIN_PROBE_CHILD_DIR')
+    if ($script:childDir -and $File -eq $Binary) { $start.Environment['WIN_PROBE_CHILD_DIR'] = $script:childDir }
     $process = [Diagnostics.Process]::Start($start)
     try {
         $read = $process.StandardOutput.ReadToEndAsync()
@@ -26,6 +28,38 @@ function Invoke-JsonProcess([string]$File, [string[]]$Parameters, [int]$Seconds,
         }
         return $value
     } finally { $process.Dispose() }
+}
+
+function Initialize-Observer([string]$Directory, [string]$Source, [string]$ExpectedHash) {
+    $system = [Environment]::SystemDirectory
+    $privileges = & "$system\whoami.exe" /priv /fo csv /nh 2>$null
+    $available = @{exit_code=$LASTEXITCODE}
+    foreach ($name in 'SeAssignPrimaryTokenPrivilege','SeIncreaseQuotaPrivilege','SeImpersonatePrivilege') {
+        if (!$available.exit_code) { $available[$name] = [bool]($privileges -match ('^\s*"?{0}"?,' -f $name)) }
+    }
+    $context['privileges'] = $available
+    function Set-ProbeAcl([string]$Target, [string[]]$Options) {
+        & "$system\icacls.exe" $Target @Options 2>&1 | Out-Null
+        if ($LASTEXITCODE) { throw "ACL operation failed ($LASTEXITCODE)" }
+    }
+    # Keep writable temporary data separate from both executable search directories.
+    Set-ProbeAcl $Source @('/verify')
+    Set-ProbeAcl $Directory @('/grant:r','*S-1-5-18:(OI)(CI)F','*S-1-5-32-544:(OI)(CI)F','*S-1-5-11:(OI)(CI)RX')
+    Set-ProbeAcl $Directory @('/inheritance:r')
+    $scratch = [IO.Directory]::CreateDirectory((Join-Path $Directory 'scratch')).FullName
+    Set-ProbeAcl $scratch @('/grant:r','*S-1-5-11:(OI)(CI)M')
+    Set-ProbeAcl $scratch @('/setintegritylevel','(OI)(CI)M')
+    $image = Join-Path $Directory 'observer.exe'
+    [IO.File]::WriteAllBytes($image,[IO.File]::ReadAllBytes($Source))
+    Set-ProbeAcl $image @('/verify')
+    $pin = [IO.File]::OpenRead($image)
+    try {
+        $hash = (Get-FileHash -InputStream $pin -Algorithm SHA256).Hash
+        if ($hash -cne $ExpectedHash) { throw 'Child image mismatch' }
+        $context['child_sha256'] = $hash
+        $script:childDir = $Directory
+        return $pin
+    } catch { $pin.Dispose(); throw }
 }
 
 function New-Facts {
@@ -54,20 +88,22 @@ function Find-Browsers {
     $publisher = (Get-Item -LiteralPath "$env:SystemRoot\System32\user32.dll").VersionInfo.CompanyName
     $seen = @{}
     $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)})
+    $clients = @(Get-ChildItem 'HKLM:\SOFTWARE\Clients\StartMenuInternet' -ErrorAction SilentlyContinue |
+        ForEach-Object { Get-Item -LiteralPath "$($_.PSPath)\shell\open\command" -ErrorAction SilentlyContinue } |
+        ForEach-Object { $_.GetValue('') })
     foreach ($root in $roots) {
         if (!$root) { continue }
         # Use installed application registrations, never take a command line from the user profile.
         foreach ($file in Get-ChildItem "$root\*\*\Application\*.exe" -File -ErrorAction SilentlyContinue) {
             $key = "HKLM:\SOFTWARE\Classes\Applications\$($file.Name)\shell\open\command"
             $registered = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue
-            $client = Get-ChildItem 'HKLM:\SOFTWARE\Clients\StartMenuInternet' -ErrorAction SilentlyContinue |
-                ForEach-Object { Get-Item -LiteralPath "$($_.PSPath)\shell\open\command" -ErrorAction SilentlyContinue } |
-                Where-Object { $_.GetValue('') -like "*$($file.FullName)*" }
-            if (!$client -and (!$registered -or $registered.GetValue('') -notlike "*$($file.FullName)*")) { continue }
+            $pattern = '^\s*"?' + [regex]::Escape($file.FullName) + '"?(?:\s|$)'
+            $client = [bool]($clients -match $pattern)
+            if (!$client -and (!$registered -or $registered.GetValue('') -notmatch $pattern)) { continue }
             if ($seen.Contains($file.Name)) { continue }
             $seen[$file.Name] = $true
             [pscustomobject]@{ path=$file.FullName; version=(@($file.VersionInfo.FileMajorPart,$file.VersionInfo.FileMinorPart,$file.VersionInfo.FileBuildPart,$file.VersionInfo.FilePrivatePart) -join '.')
-                system=($publisher -and $file.VersionInfo.CompanyName -eq $publisher) }
+                client=$client; system=($publisher -and $file.VersionInfo.CompanyName -eq $publisher) }
         }
     }
 }
@@ -77,19 +113,38 @@ function Get-CombinedStatus($Parts) {
     if ($states -contains 'BLOCKED' -and $states -notcontains 'MEASURED' -and $states -notcontains 'PASS') { return 'BLOCKED' }
     'MEASURED'
 }
-function Get-BurstStatus($Samples) {
+function Get-BurstStatus($Samples, [switch]$Medium, [int]$Target) {
     if ($Samples -is [Collections.IDictionary] -and $Samples.status -in 'FAIL','BLOCKED') { return $Samples.status }
+    if ($Medium -and !$Samples.Count) { return 'BLOCKED' }
     if ($Samples.Count -ne 4 -or ($Samples.units -join ',') -ne '32,80,160,320') { return 'FAIL' }
+    $status = 'PASS'
     foreach ($s in $Samples) {
+        if ($Medium) {
+            if ($s.sender_rid -ne 8192 -or !$Target -or $s.target_rid -ne $Target) { return 'FAIL' }
+            if ($s.status -eq 'MEASURED' -and $s.injection_rejected -and $s.sent -eq 0 -and
+                $s.received_units -eq 0 -and $null -ne $s.send_us -and $s.observed_ms -ge 350) {
+                $status = 'MEASURED'
+                continue
+            }
+        }
         if ($null -eq $s.send_us -or $s.status -ne 'PASS' -or !$s.exact -or $s.sent -ne 2*$s.units -or $s.received_units -ne $s.units -or
             $s.missing_units -ne 0 -or $s.extra_units -ne 0 -or $s.reordered -or $null -eq $s.first_exact_ms) { return 'FAIL' }
     }
-    'PASS'
+    $status
 }
 function Get-Page([object]$App) {
-    if (!$App) { return @{status='BLOCKED'; reason='browser not found'} }
+    if (!$App) { return @{status='BLOCKED'; reason='no registered browser candidate'} }
     $v = Get-Sample 'browser' $App.path
     $v['version'] = $App.version
+    if ($v.K6 -or $v.K8) {
+        foreach ($key in 'K6','K8') {
+            if ($v[$key].status -in 'MEASURED','PASS' -and
+                (!(Test-Peer $v.identity) -or !$v.clean_exit -or $v.sender_rid -ne 12288)) {
+                $v[$key].status = 'FAIL'
+                $v[$key]['error'] = 'Unverified browser peer'
+            }
+        }
+    }
     try { $v['image_sha256'] = (Get-FileHash -LiteralPath $App.path -Algorithm SHA256).Hash }
     catch { $v['status']='FAIL'; $v['reason']='browser hash unavailable' }
     $v
@@ -132,7 +187,7 @@ function Invoke-Kernel {
     }
     $facts.K11 = $layout
     $screen = Get-Sample 'screen'
-    try { $apps = @(Find-Browsers) } catch { $apps = @(); $context['discovery_error'] = $_.Exception.HResult }
+    try { $apps = @(Find-Browsers | Sort-Object client -Descending -Stable) } catch { $apps = @(); $context['discovery_error'] = $_.Exception.HResult }
     $page = Get-Page ($apps | Where-Object system | Select-Object -First 1)
     $second = Get-Page ($apps | Where-Object { !$_.system } | Select-Object -First 1)
     foreach ($pair in @(@('system_browser',$page),@('additional_browser',$second))) {
@@ -153,18 +208,20 @@ function Invoke-Kernel {
     } else { @{status='BLOCKED';reason='editor launcher unavailable'} }
     $uia = Get-Part $page 'K8'
     $uiaState = if ($uia.status -eq 'MEASURED' -and $uia.full_page.status -ne 'MEASURED') { 'BLOCKED' } else { $uia.status }
-    $facts.K8 = [ordered]@{status=$uiaState; browser=$uia; editor=$optional}
+    $facts.K8 = [ordered]@{status=$uiaState; browser=$uia; additional=(Get-Part $second 'K8'); editor=$optional}
     $edit = if ($native.samples) { @($native.samples | Where-Object { !$_.medium_sender }) } else { $native }
     $text = if ($page.K9) { $page.K9.textarea } else { $page }
     $rich = if ($page.K9) { $page.K9.contenteditable } else { $page }
     $statuses = @((Get-BurstStatus $edit),(Get-BurstStatus $text),(Get-BurstStatus $rich))
     $state = if ('FAIL' -in $statuses) {'FAIL'} elseif ('BLOCKED' -in $statuses) {'BLOCKED'} else {'PASS'}
     $middle = @($native.samples | Where-Object medium_sender)
-    if ('FAIL' -in $middle.status -or 'FAIL' -in $page.K9.medium.textarea.status -or 'FAIL' -in $page.K9.medium.contenteditable.status) { $state = 'FAIL' }
-    if ($state -eq 'PASS' -and ($middle.Count -ne 4 -or $page.K9.medium.textarea.Count -ne 4 -or $page.K9.medium.contenteditable.Count -ne 4)) { $state = 'BLOCKED' }
-    if ($state -eq 'PASS' -and (!(Test-Peer $native.identity) -or !(Test-Peer $page.identity) -or
-        $null -eq $page.browser_rid -or 'MEASURED' -in $middle.status -or 'MEASURED' -in $page.K9.medium.textarea.status -or
-        'MEASURED' -in $page.K9.medium.contenteditable.status)) { $state = 'MEASURED' }
+    $mediumStates = @((Get-BurstStatus $middle -Medium -Target 12288),
+        (Get-BurstStatus $page.K9.medium.textarea -Medium -Target $page.browser_rid),
+        (Get-BurstStatus $page.K9.medium.contenteditable -Medium -Target $page.browser_rid))
+    if ('FAIL' -in $mediumStates -or ($middle.Count -and (!(Test-Peer $native.identity) -or $native.target_rid -ne 12288)) -or
+        ($page.K9.medium -and (!(Test-Peer $page.identity) -or !$page.clean_exit))) { $state = 'FAIL' }
+    if ($state -eq 'PASS' -and 'BLOCKED' -in $mediumStates) { $state = 'BLOCKED' }
+    if ($state -eq 'PASS' -and 'MEASURED' -in $mediumStates) { $state = 'MEASURED' }
     $facts.K9 = [ordered]@{status=$state; native=$native; textarea=$text; contenteditable=$rich; medium_browser=$page.K9.medium}
     $f11 = Get-Part $page 'K12'
     $facts.K12 = [ordered]@{status=(Get-CombinedStatus @((Get-Part $screen 'borderless'),(Get-Part $screen 'exclusive'),$f11))
@@ -243,7 +300,17 @@ function Format-Fact([string]$Id,$Row) {
 }
 
 function Test-Peer($Identity) {
-    $Identity.child_integrity_rid -eq 8192 -and $Identity.parent_high_target_rid -eq 12288 -and
+    if (!$Identity.launch_attempts.Count) { return $false }
+    $last = $Identity.launch_attempts[-1]
+    $api = switch ($Identity.launch_path) {
+        { $_ -in 'A-safer','C-lua' } { 'CreateProcessAsUserW' }
+        { $_ -in 'B-shell','C-linked' } { 'CreateProcessWithTokenW' }
+    }
+    $api -and $api -eq $Identity.launcher -and $last.api -eq $api -and $last.path -eq $Identity.launch_path -and
+        $last.status -eq 'VERIFIED' -and $last.pid -eq $Identity.child_pid -and $last.token_rid -eq 8192 -and
+        $last.process_rid -eq 8192 -and $Identity.process_rid -eq 8192 -and $Identity.parent_rid -eq 12288 -and
+        $Identity.desktop_verified -and $Identity.image_rx -and $Identity.temp_rw -and
+        $Identity.child_integrity_rid -eq 8192 -and $Identity.parent_high_target_rid -eq 12288 -and
         $Identity.child_pid -gt 0 -and $Identity.target_pid -gt 0 -and $Identity.child_pid -ne $Identity.target_pid
 }
 function Test-CrossRow([string]$Id, $Record) {

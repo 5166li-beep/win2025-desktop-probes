@@ -169,10 +169,14 @@ impl Observer {
             GetModuleHandleW(null_mut()),
             null_mut(),
         );
-        ensure!(
-            !h.is_null() && SetWindowSubclass(h, Some(observe), 1, 0) != 0,
-            "observer window"
-        );
+        if h.is_null() {
+            return Err(anyhow::Error::from(std::io::Error::last_os_error())
+                .context("CreateWindowExW(observer)"));
+        }
+        if SetWindowSubclass(h, Some(observe), 1, 0) == 0 {
+            DestroyWindow(h);
+            anyhow::bail!("observer subclass unavailable");
+        }
         C.with_borrow_mut(|c| c.target = target as usize);
         Ok(Self {
             window: h,

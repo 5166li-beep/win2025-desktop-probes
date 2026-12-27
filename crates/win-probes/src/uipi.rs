@@ -1,21 +1,25 @@
 use crate::desktop::*;
-use anyhow::{ensure, Result};
+mod token;
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Write},
     os::windows::{
         ffi::OsStrExt,
+        fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
+    path::PathBuf,
     ptr::{null, null_mut},
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
+use win_probes::launch::{launch, verify_peer, Route};
 use windows_sys::Win32::{
     Foundation::*,
     Security::*,
-    System::{SystemServices::*, Threading::*},
+    System::{StationsAndDesktops::*, SystemServices::*, Threading::*},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -59,104 +63,16 @@ unsafe fn integrity(root: HWND) -> Result<u32> {
     process_rid(process.0)
 }
 
-pub unsafe fn process_rid(process: HANDLE) -> Result<u32> {
-    let mut token = null_mut();
-    ensure!(
-        OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0,
-        "OpenProcessToken"
-    );
-    let token = Handle(token);
-    let mut buffer = [0usize; 64]; // aligned storage for TOKEN_MANDATORY_LABEL and its SID
-    let mut bytes = 0;
-    ensure!(
-        GetTokenInformation(
-            token.0,
-            TokenIntegrityLevel,
-            buffer.as_mut_ptr().cast(),
-            size_of_val(&buffer) as u32,
-            &mut bytes
-        ) != 0,
-        "TokenIntegrityLevel"
-    );
-    let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-    ensure!(!sid.is_null() && IsValidSid(sid) != 0, "integrity SID");
-    let count = *GetSidSubAuthorityCount(sid);
-    ensure!(count > 0, "empty integrity SID");
-    Ok(*GetSidSubAuthority(sid, count as u32 - 1))
+fn check(ok: i32, op: &'static str) -> Result<()> {
+    if ok == 0 {
+        return Err(io::Error::last_os_error()).context(op);
+    }
+    Ok(())
 }
 
-unsafe fn medium_token() -> Result<Handle> {
-    let mut source = null_mut();
-    ensure!(
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_DUPLICATE | TOKEN_QUERY,
-            &mut source
-        ) != 0,
-        "open current token: {}",
-        io::Error::last_os_error()
-    );
-    let source = Handle(source);
-    let mut primary = null_mut();
-    let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
-    ensure!(
-        DuplicateTokenEx(
-            source.0,
-            access,
-            null(),
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut primary
-        ) != 0,
-        "duplicate primary: {}",
-        io::Error::last_os_error()
-    );
-    let primary = Handle(primary);
-    #[repr(C)]
-    #[derive(Default)]
-    struct Label {
-        info: TOKEN_MANDATORY_LABEL,
-        sid: [u32; SECURITY_MAX_SID_SIZE as usize / 4],
-    }
-    let mut label = Label::default();
-    let mut bytes = size_of_val(&label.sid) as u32;
-    let sid = label.sid.as_mut_ptr().cast();
-    ensure!(
-        CreateWellKnownSid(WinMediumLabelSid, null_mut(), sid, &mut bytes) != 0,
-        "medium SID"
-    );
-    label.info.Label = SID_AND_ATTRIBUTES {
-        Sid: sid,
-        Attributes: SE_GROUP_INTEGRITY as u32,
-    };
-    ensure!(
-        SetTokenInformation(
-            primary.0,
-            TokenIntegrityLevel,
-            (&raw const label).cast(),
-            size_of::<TOKEN_MANDATORY_LABEL>() as u32 + bytes
-        ) != 0,
-        "set medium IL: {}",
-        io::Error::last_os_error()
-    );
-    // Disable nonessential privileges on the lowered primary token.
-    let mut restricted = null_mut();
-    ensure!(
-        CreateRestrictedToken(
-            primary.0,
-            DISABLE_MAX_PRIVILEGE,
-            0,
-            null(),
-            0,
-            null(),
-            0,
-            null(),
-            &mut restricted
-        ) != 0,
-        "restrict token: {}",
-        io::Error::last_os_error()
-    );
-    Ok(Handle(restricted))
+pub unsafe fn process_rid(process: HANDLE) -> Result<u32> {
+    let token = token::open(process, TOKEN_QUERY)?;
+    token::rid(token.0)
 }
 
 fn marker() -> [INPUT; 2] {
@@ -180,7 +96,7 @@ pub unsafe fn window_rid(hwnd: HWND) -> Result<u32> {
         0,
         window_pid(hwnd),
     ));
-    ensure!(!p.0.is_null(), "query target process");
+    check((!p.0.is_null()) as i32, "OpenProcess(target)")?;
     process_rid(p.0)
 }
 
@@ -188,14 +104,15 @@ pub unsafe fn window_rid(hwnd: HWND) -> Result<u32> {
 // shared files, environment dump or assumptions about standard streams.
 struct Channel {
     tx: File,
-    rx: Receiver<String>,
+    rx: Receiver<io::Result<String>>,
 }
 impl Channel {
     fn new(read: File, tx: File) -> Self {
         let (send, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(read).lines().map_while(Result::ok) {
-                if send.send(line).is_err() {
+            for line in BufReader::new(read).lines() {
+                let failed = line.is_err();
+                if send.send(line).is_err() || failed {
                     break;
                 }
             }
@@ -210,7 +127,7 @@ impl Channel {
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(ms) {
             match self.rx.try_recv() {
-                Ok(line) => return Ok(serde_json::from_str(&line)?),
+                Ok(line) => return Ok(serde_json::from_str(&line.context("read pipe")?)?),
                 Err(TryRecvError::Disconnected) => anyhow::bail!("peer closed pipe"),
                 Err(TryRecvError::Empty) => {
                     if sent_only {
@@ -235,7 +152,7 @@ impl Channel {
 
 unsafe fn duplicate(process: HANDLE, h: HANDLE) -> Result<usize> {
     let mut remote = null_mut();
-    ensure!(
+    check(
         DuplicateHandle(
             GetCurrentProcess(),
             h,
@@ -243,87 +160,50 @@ unsafe fn duplicate(process: HANDLE, h: HANDLE) -> Result<usize> {
             &mut remote,
             0,
             0,
-            DUPLICATE_SAME_ACCESS
-        ) != 0,
-        "duplicate pipe"
-    );
+            DUPLICATE_SAME_ACCESS,
+        ),
+        "DuplicateHandle(pipe)",
+    )?;
     Ok(remote as usize)
 }
 
-// Retry only for a disabled privilege already assigned to this test process.
-unsafe fn with_impersonation(create: impl FnOnce() -> u32) -> Result<u32> {
-    let mut token = null_mut();
-    ensure!(
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
-            &mut token
-        ) != 0,
-        "open privilege token error {}",
-        GetLastError()
-    );
-    let token = Handle(token);
-    let mut luid = LUID::default();
-    ensure!(
-        LookupPrivilegeValueW(null(), SE_IMPERSONATE_NAME, &mut luid) != 0,
-        "impersonation lookup"
-    );
-    let desired = TOKEN_PRIVILEGES {
-        PrivilegeCount: 1,
-        Privileges: [LUID_AND_ATTRIBUTES {
-            Luid: luid,
-            Attributes: SE_PRIVILEGE_ENABLED,
-        }],
-    };
-    let mut previous = TOKEN_PRIVILEGES::default();
-    let mut bytes = 0;
-    SetLastError(0);
-    let ok = AdjustTokenPrivileges(
-        token.0,
-        0,
-        &desired,
-        size_of_val(&previous) as _,
-        &mut previous,
-        &mut bytes,
-    );
-    let error = GetLastError();
-    ensure!(
-        ok != 0 && error == 0,
-        "launch error 1314, impersonation unavailable {error}"
-    );
-    let result = create();
-    if previous.PrivilegeCount != 0 {
-        ensure!(
-            AdjustTokenPrivileges(token.0, 0, &previous, 0, null_mut(), null_mut()) != 0,
-            "privilege restore"
-        );
-    }
-    Ok(result)
-}
-
 const BOOT: u32 = WM_APP + 27;
-pub struct Peer {
-    channel: Channel,
+const DESKTOP: &str = r"winsta0\default";
+
+struct Started {
     process: Handle,
-    pub ids: Value,
+    pid: u32,
+    tid: u32,
+}
+impl Drop for Started {
+    fn drop(&mut self) {
+        // Never leave a failed bootstrap running during another attempt.
+        unsafe {
+            if WaitForSingleObject(self.process.0, 0) == WAIT_TIMEOUT {
+                TerminateProcess(self.process.0, 1);
+                WaitForSingleObject(self.process.0, 500);
+            }
+        }
+    }
 }
 
-impl Peer {
-    pub unsafe fn open(host: &Host) -> Result<Self> {
-        let high = process_rid(GetCurrentProcess())?;
-        ensure!(high == 12288, "expected High RID, got {high}");
-        let token = medium_token()?;
-        let exe: Vec<_> = std::env::current_exe()?
-            .as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect();
-        let cmd = wide(&format!(
-            "probe uipi-child {} {} {}",
-            GetCurrentProcessId(),
-            host.root as usize,
-            host.edit as usize
-        ));
+struct Command {
+    exe: Vec<u16>,
+    args: Vec<u16>,
+    cwd: Vec<u16>,
+    env: Vec<u16>,
+}
+
+impl Command {
+    fn new(host: &Host) -> Result<Self> {
+        let stage = std::env::var_os("WIN_PROBE_CHILD_DIR").map(PathBuf::from);
+        let exe = match &stage {
+            Some(dir) => dir.join("observer.exe"),
+            None => std::env::current_exe()?,
+        };
+        let temp = stage
+            .map(|dir| dir.join("scratch"))
+            .unwrap_or_else(std::env::temp_dir);
         let mut env = Vec::new();
         for name in [
             "LOCALAPPDATA",
@@ -333,80 +213,173 @@ impl Peer {
             "USERPROFILE",
             "WIN_PROBE_DISPOSABLE",
         ] {
-            if let Some(value) = std::env::var_os(name) {
+            let value = match name {
+                "TEMP" | "TMP" => Some(temp.clone().into_os_string()),
+                _ => std::env::var_os(name),
+            };
+            if let Some(value) = value {
                 env.extend(format!("{name}=").encode_utf16());
                 env.extend(value.encode_wide().chain([0]));
             }
         }
         env.push(0);
+        let cwd = exe
+            .parent()
+            .context("missing program directory")?
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let args = wide(&format!(
+            "probe uipi-child {} {} {}",
+            std::process::id(),
+            host.root as usize,
+            host.edit as usize
+        ));
+        Ok(Self {
+            exe: exe.as_os_str().encode_wide().chain([0]).collect(),
+            args,
+            cwd,
+            env,
+        })
+    }
+
+    unsafe fn start(&self, route: Route, row: &mut Value) -> Result<Started> {
+        let token = token::prepare(route, row)?;
+        let mut desktop = wide(DESKTOP);
         let si = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as _,
+            lpDesktop: desktop.as_mut_ptr(),
             ..Default::default()
         };
-        let mut pi = PROCESS_INFORMATION::default();
-        let mut create = || {
-            let mut command = cmd.clone();
-            if CreateProcessWithTokenW(
-                token.0,
-                0,
-                exe.as_ptr(),
-                command.as_mut_ptr(),
-                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                env.as_ptr().cast(),
-                null(),
-                &si,
-                &mut pi,
-            ) != 0
-            {
-                0
+        let create = || {
+            let mut pi = PROCESS_INFORMATION::default();
+            let mut command = self.args.clone();
+            let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+            let ok = if route.as_user() {
+                CreateProcessAsUserW(
+                    token.0,
+                    self.exe.as_ptr(),
+                    command.as_mut_ptr(),
+                    null(),
+                    null(),
+                    0,
+                    flags,
+                    self.env.as_ptr().cast(),
+                    self.cwd.as_ptr(),
+                    &si,
+                    &mut pi,
+                )
             } else {
-                GetLastError()
-            }
+                CreateProcessWithTokenW(
+                    token.0,
+                    0,
+                    self.exe.as_ptr(),
+                    command.as_mut_ptr(),
+                    flags,
+                    self.env.as_ptr().cast(),
+                    self.cwd.as_ptr(),
+                    &si,
+                    &mut pi,
+                )
+            };
+            check(ok, route.api())?;
+            let _thread = Handle(pi.hThread);
+            Ok(Started {
+                process: Handle(pi.hProcess),
+                pid: pi.dwProcessId,
+                tid: pi.dwThreadId,
+            })
         };
-        let first = create();
-        let retry = first == ERROR_PRIVILEGE_NOT_HELD;
-        let error = if retry {
-            with_impersonation(create)?
+        if route.as_user() {
+            create()
         } else {
-            first
-        };
-        ensure!(error == 0, "CreateProcessWithTokenW error {error}");
-        let process = Handle(pi.hProcess);
-        let _thread = Handle(pi.hThread);
-        let (input, tx) = io::pipe()?;
-        let (rx, output) = io::pipe()?;
-        let read = duplicate(process.0, input.as_raw_handle())?;
-        let write = duplicate(process.0, output.as_raw_handle())?;
+            token::with_impersonation(row, create)
+        }
+    }
+}
+
+pub struct Peer {
+    channel: Channel,
+    child: Started,
+    pub ids: Value,
+}
+
+impl Peer {
+    pub unsafe fn open(host: &Host) -> Result<Self> {
+        let high = process_rid(GetCurrentProcess())?;
+        ensure!(high == 12288, "expected High RID, got {high}");
+        ensure!(
+            window_pid(host.root) == GetCurrentProcessId()
+                && window_pid(host.edit) == GetCurrentProcessId()
+                && IsChild(host.root, host.edit) != 0,
+            "host ownership"
+        );
+        let command = Command::new(host)?;
+        let (mut peer, attempts) = launch(|route, row| {
+            let child = command.start(route, row)?;
+            row["pid"] = json!(child.pid);
+            let result = Self::connect(&child, row);
+            if result.is_err() {
+                let mut code = 0;
+                if GetExitCodeProcess(child.process.0, &mut code) != 0
+                    && code != STILL_ACTIVE as u32
+                {
+                    row["exit_code"] = json!(code);
+                }
+            }
+            let (channel, mut ids) = result?;
+            ids["launcher"] = json!(route.api());
+            ids["launch_path"] = json!(route.name());
+            Ok(Self {
+                channel,
+                child,
+                ids,
+            })
+        })?;
+        peer.ids["launch_attempts"] = json!(attempts);
+        Ok(peer)
+    }
+
+    unsafe fn connect(child: &Started, row: &mut Value) -> Result<(Channel, Value)> {
+        let process = child.process.0;
+        let medium = process_rid(process)?;
+        row["process_rid"] = json!(medium);
+        ensure!(medium == 8192, "unexpected process RID {medium}");
+        let (input, tx) = io::pipe().context("input pipe")?;
+        let (rx, output) = io::pipe().context("output pipe")?;
+        let read = duplicate(process, input.as_raw_handle())?;
+        let write = duplicate(process, output.as_raw_handle())?;
         drop((input, output));
         let start = Instant::now();
-        while PostThreadMessageW(pi.dwThreadId, BOOT, read, write as isize) == 0 {
-            ensure!(
-                start.elapsed() < Duration::from_secs(5)
-                    && WaitForSingleObject(process.0, 0) == WAIT_TIMEOUT,
-                "child queue unavailable, error {}",
-                GetLastError()
-            );
+        while PostThreadMessageW(child.tid, BOOT, read, write as isize) == 0 {
+            let error = GetLastError();
+            if error != ERROR_INVALID_THREAD_ID
+                || start.elapsed() >= Duration::from_secs(3)
+                || WaitForSingleObject(process, 0) != WAIT_TIMEOUT
+            {
+                return Err(io::Error::from_raw_os_error(error as i32))
+                    .context("PostThreadMessageW(boot)");
+            }
             pump(2);
         }
         let channel = Channel::new(
             File::from(OwnedHandle::from(rx)),
             File::from(OwnedHandle::from(tx)),
         );
-        let mut ids = channel.read(6000, false)?;
-        ids["privilege_retry"] = json!(retry);
-        ids["launcher"] = json!("CreateProcessWithTokenW");
-        ensure!(
-            ids["child_integrity_rid"] == 8192
-                && ids["parent_high_target_rid"] == high
-                && ids["child_pid"] == pi.dwProcessId
-                && process_rid(process.0)? == 8192,
-            "child identity {ids}"
-        );
-        Ok(Self {
-            channel,
-            process,
-            ids,
-        })
+        let mut ids = channel.read(3000, false)?;
+        if let Some(reason) = ids["error"].as_str() {
+            if ids["win32"].is_number() {
+                row["win32"] = ids["win32"].clone();
+            }
+            anyhow::bail!("child setup: {reason}");
+        }
+        let parent = process_rid(GetCurrentProcess())?;
+        let observed = process_rid(process)?;
+        verify_peer(&ids, GetCurrentProcessId(), child.pid, parent, observed)?;
+        ids["process_rid"] = json!(observed);
+        ids["parent_rid"] = json!(parent);
+        Ok((channel, ids))
     }
     pub unsafe fn call(&mut self, op: &str, arg: usize) -> Result<Value> {
         self.channel.send(json!([op, arg]))?;
@@ -421,13 +394,48 @@ impl Peer {
         self.call("end", 0)?;
         let mut status = 1;
         ensure!(
-            WaitForSingleObject(self.process.0, 2000) == WAIT_OBJECT_0
-                && GetExitCodeProcess(self.process.0, &mut status) != 0
+            WaitForSingleObject(self.child.process.0, 2000) == WAIT_OBJECT_0
+                && GetExitCodeProcess(self.child.process.0, &mut status) != 0
                 && status == 0,
             "child exit {status}"
         );
         Ok(())
     }
+}
+
+// Check effective access under the actual child token, without changing the desktop DACL.
+unsafe fn check_access() -> Result<()> {
+    let station = OpenWindowStationW(
+        wide("winsta0").as_ptr(),
+        0,
+        (WINSTA_READATTRIBUTES | WINSTA_ACCESSCLIPBOARD) as u32,
+    );
+    check((!station.is_null()) as i32, "OpenWindowStationW")?;
+    CloseWindowStation(station);
+    let desktop = OpenDesktopW(
+        wide("default").as_ptr(),
+        0,
+        0,
+        DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW,
+    );
+    check((!desktop.is_null()) as i32, "OpenDesktopW")?;
+    CloseDesktop(desktop);
+    File::options()
+        .read(true)
+        .access_mode(GENERIC_READ | GENERIC_EXECUTE)
+        .open(std::env::current_exe()?)
+        .context("image RX")?;
+    let path = std::env::temp_dir().join(format!("access-{}.tmp", std::process::id()));
+    let mut file = File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .context("scratch RW")?;
+    file.write_all(b"1").context("scratch write")?;
+    drop(file);
+    std::fs::remove_file(path).context("scratch cleanup")?;
+    Ok(())
 }
 
 pub unsafe fn child() -> Result<Value> {
@@ -445,30 +453,47 @@ pub unsafe fn child() -> Result<Value> {
         File::from_raw_handle(msg.wParam as HANDLE),
         File::from_raw_handle(msg.lParam as HANDLE),
     );
-    let mut args = std::env::args().skip(2);
-    let pid: u32 = args.next().unwrap_or_default().parse()?;
-    let host = std::mem::ManuallyDrop::new(Host {
-        root: args.next().unwrap_or_default().parse::<usize>()? as HWND,
-        edit: args.next().unwrap_or_default().parse::<usize>()? as HWND,
-    });
-    ensure!(
-        window_pid(host.root) == pid && IsChild(host.root, host.edit) != 0,
-        "invalid host"
-    );
-    let rid = process_rid(GetCurrentProcess())?;
-    let high = window_rid(host.root)?;
-    ch.send(
-        json!({"child_integrity_rid":rid,"child_pid":GetCurrentProcessId(),
-        "parent_high_target_rid":high,"target_pid":pid}),
-    )?;
-    ensure!(rid == 8192 && high == 12288, "integrity mismatch");
-    let mut state = crate::observer::Observer::new(host.root)?;
+    let setup = (|| -> Result<_> {
+        let mut args = std::env::args().skip(2);
+        let pid: u32 = args.next().unwrap_or_default().parse()?;
+        let host = std::mem::ManuallyDrop::new(Host {
+            root: args.next().unwrap_or_default().parse::<usize>()? as HWND,
+            edit: args.next().unwrap_or_default().parse::<usize>()? as HWND,
+        });
+        ensure!(
+            window_pid(host.root) == pid
+                && window_pid(host.edit) == pid
+                && IsChild(host.root, host.edit) != 0,
+            "invalid host"
+        );
+        let rid = process_rid(GetCurrentProcess())?;
+        let high = window_rid(host.root)?;
+        ensure!(
+            rid == 8192 && high == 12288,
+            "integrity mismatch {rid}/{high}"
+        );
+        check_access()?;
+        let observer = crate::observer::Observer::new(host.root)?;
+        ch.send(json!({"child_integrity_rid":rid,"child_pid":GetCurrentProcessId(),
+            "parent_high_target_rid":high,"target_pid":pid,"desktop_verified":true,"image_rx":true,"temp_rw":true}))?;
+        Ok((host, observer))
+    })();
+    let (host, mut state) = match setup {
+        Ok(ready) => ready,
+        Err(error) => {
+            let code = error
+                .downcast_ref::<io::Error>()
+                .and_then(|e| e.raw_os_error());
+            ch.send(json!({"error":error.to_string(),"win32":code}))?;
+            return Err(error);
+        }
+    };
     loop {
         let v = ch.read(60000, false)?;
         let op = v[0].as_str().unwrap_or_default();
         let arg = v[1].as_u64().unwrap_or_default() as usize;
         let result = match op {
-            "check" => check(&host),
+            "check" => check_input(&host),
             "end" => Ok(json!(true)),
             _ => state.command(op, arg, &host),
         };
@@ -483,7 +508,7 @@ pub unsafe fn child() -> Result<Value> {
     Ok(json!({}))
 }
 
-unsafe fn check(host: &Host) -> Result<Value> {
+unsafe fn check_input(host: &Host) -> Result<Value> {
     let (target_rid, times) = sample_integrity(host.root)?;
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as _,
@@ -521,19 +546,24 @@ pub unsafe fn run(host: &Host) -> Result<Value> {
     );
     let _other = Host::open()?;
     let mut peer = Peer::open(host)?;
-    let switch = crate::observer::switch(host, &mut peer)?;
-    let initial = losses();
-    let mut data = peer.call("check", 0)?;
-    data["foreground_hook"] = switch["win_event_received"].clone();
-    data["identity"] = peer.ids.clone();
-    peer.close()?;
-    pump(100);
-    host.focused()?;
-    ensure!(losses() == initial, "focus changed during input");
-    SetLastError(0);
-    let empty = GetWindowTextLengthW(host.edit) == 0 && GetLastError() == 0;
-    data["same_il_control"] = json!(true);
-    data["target_empty"] = json!(empty);
-    data["uipi_blocked_sendinput"] = json!(empty && data["sendinput_count"] == 0);
+    let ids = peer.ids.clone();
+    let result = (|| -> Result<_> {
+        let switch = crate::observer::switch(host, &mut peer)?;
+        let initial = losses();
+        let mut data = peer.call("check", 0)?;
+        data["foreground_hook"] = switch["win_event_received"].clone();
+        peer.close()?;
+        pump(100);
+        host.focused()?;
+        ensure!(losses() == initial, "focus changed during input");
+        SetLastError(0);
+        let empty = GetWindowTextLengthW(host.edit) == 0 && GetLastError() == 0;
+        data["same_il_control"] = json!(true);
+        data["target_empty"] = json!(empty);
+        data["uipi_blocked_sendinput"] = json!(empty && data["sendinput_count"] == 0);
+        Ok(data)
+    })();
+    let mut data = result.with_context(|| format!("verified peer {ids}"))?;
+    data["identity"] = ids;
     Ok(data)
 }

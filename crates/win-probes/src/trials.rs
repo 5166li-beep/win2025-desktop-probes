@@ -9,7 +9,7 @@ use std::{
 use win_probes::measurement::{differences, payload};
 use windows_sys::Win32::{
     Foundation::*,
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcess},
     UI::{Input::KeyboardAndMouse::*, Shell::SHQueryUserNotificationState, WindowsAndMessaging::*},
 };
 
@@ -60,6 +60,8 @@ pub unsafe fn queue(host: &Host, peer: &mut Peer) -> Result<Value> {
 
 pub const LENGTHS: [usize; 4] = [32, 80, 160, 320];
 pub unsafe fn send_burst(root: HWND, n: usize) -> Result<Value> {
+    let sender = process_rid(GetCurrentProcess())?;
+    let target = window_rid(root)?;
     ensure!(
         LENGTHS.contains(&n) && GetForegroundWindow() == root,
         "burst target"
@@ -79,7 +81,8 @@ pub unsafe fn send_burst(root: HWND, n: usize) -> Result<Value> {
         inputs.as_ptr(),
         size_of::<INPUT>() as _,
     );
-    Ok(json!({"units":n,"sent":sent,"send_us":start.elapsed().as_micros()}))
+    let elapsed = start.elapsed().as_micros();
+    Ok(json!({"units":n,"sent":sent,"send_us":elapsed,"sender_rid":sender,"target_rid":target}))
 }
 pub unsafe fn burst(
     root: HWND,
@@ -371,7 +374,7 @@ unsafe fn exclusive(h: HWND, peer: Option<&mut Peer>) -> Result<Value> {
     sample
 }
 pub unsafe fn screen(host: &Host) -> Result<Value> {
-    let mut peer = Peer::open(host).ok();
+    let mut peer = Peer::open(host);
     let h = host.root;
     ensure!(
         SetWindowLongW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as _) != 0
@@ -391,15 +394,16 @@ pub unsafe fn screen(host: &Host) -> Result<Value> {
         "borderless"
     );
     pump(600);
-    let borderless = evidence(fullscreen(h, peer.as_mut()));
-    let exclusive = exclusive(h, peer.as_mut())
+    let borderless = evidence(fullscreen(h, peer.as_mut().ok()));
+    let exclusive = exclusive(h, peer.as_mut().ok())
         .unwrap_or_else(|e| json!({"status":"BLOCKED","reason":e.to_string()}));
-    let identity = if let Some(p) = peer {
-        let ids = p.ids.clone();
-        p.close()?;
-        ids
-    } else {
-        json!({"status":"BLOCKED"})
+    let identity = match peer {
+        Ok(p) => {
+            let ids = p.ids.clone();
+            p.close()?;
+            ids
+        }
+        Err(e) => json!({"status":"BLOCKED","reason":e.to_string()}),
     };
     Ok(json!({"identity":identity,"borderless":borderless,"exclusive":exclusive}))
 }

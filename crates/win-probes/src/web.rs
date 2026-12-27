@@ -45,6 +45,7 @@ struct Browser {
     dir: PathBuf,
     process: Child,
     started: Instant,
+    image: PathBuf,
 }
 impl Drop for Browser {
     fn drop(&mut self) {
@@ -116,37 +117,58 @@ impl Browser {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut b = Self {
+        Ok(Self {
             h: null_mut(),
             tag,
             dir,
             process,
             started,
-        };
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(18) {
+            image: canonical,
+        })
+    }
+    unsafe fn ready(&mut self) -> Result<()> {
+        let mut tagged = false;
+        let mut foreground = false;
+        while self.started.elapsed() < Duration::from_secs(18) {
             pump(100);
             let mut h = GetTopWindow(null_mut());
             for _ in 0..512 {
                 if h.is_null() {
                     break;
                 }
-                if IsWindowVisible(h) != 0
-                    && title(h, &b.tag).is_some()
-                    && image_matches(h, &canonical)
-                {
-                    b.h = h;
-                    SetForegroundWindow(h);
-                    pump(300);
-                    if b.read().is_some() {
-                        return Ok(b);
+                if IsWindowVisible(h) != 0 && title(h, &self.tag).is_some() {
+                    tagged = true;
+                    if image_matches(h, &self.image) {
+                        self.h = h;
+                        if IsIconic(h) != 0 {
+                            ShowWindow(h, SW_RESTORE);
+                        }
+                        if GetForegroundWindow() != h {
+                            SetForegroundWindow(h);
+                        }
+                        pump(250);
+                        foreground |= GetForegroundWindow() == h;
+                        if self
+                            .read()
+                            .is_some_and(|m| m.field == 0 && m.units.is_empty())
+                        {
+                            return Ok(());
+                        }
+                        break;
                     }
-                    break;
                 }
                 h = GetWindow(h, GW_HWNDNEXT);
             }
         }
-        anyhow::bail!("no verified foreground page")
+        if !tagged {
+            if let Some(status) = self.process.try_wait()? {
+                anyhow::bail!("launcher exited before page verification ({status})");
+            }
+            anyhow::bail!("no visible page with fixture marker");
+        }
+        ensure!(!self.h.is_null(), "fixture image unverified");
+        ensure!(foreground, "verified page never foreground");
+        anyhow::bail!("foreground textarea focus or initial value unconfirmed")
     }
     unsafe fn read(&self) -> Option<Mirror> {
         if GetForegroundWindow() != self.h {
@@ -421,16 +443,28 @@ unsafe fn accessible(host: &Host, b: &Browser, peer: &mut Peer) -> Result<Value>
     )
 }
 pub unsafe fn run(host: &Host) -> Result<Value> {
+    // Finish fallbacks before the browser's finite trace window starts.
     let mut peer = Peer::open(host);
-    let b = match Browser::start() {
+    let b = match Browser::start().and_then(|mut b| {
+        b.ready()?;
+        Ok(b)
+    }) {
         Ok(b) => b,
-        Err(e) => return Ok(json!({"status":"BLOCKED","reason":e.to_string()})),
+        Err(e) => {
+            let (identity, exit) = match peer {
+                Ok(p) => (p.ids.clone(), Some(p.close().is_ok())),
+                Err(err) => (json!({"status":"BLOCKED","reason":err.to_string()}), None),
+            };
+            return Ok(
+                json!({"status":"BLOCKED","reason":e.to_string(),"identity":identity,"clean_exit":exit}),
+            );
+        }
     };
     let rid = window_rid(b.h).ok();
     let (mut k6, mut k8, identity) = match &mut peer {
         Ok(p) => (
             evidence(paste(&b, p)),
-            evidence(accessible(host, &b, p)),
+            evidence(b.reset(0).and_then(|_| accessible(host, &b, p))),
             p.ids.clone(),
         ),
         Err(e) => {

@@ -21,6 +21,11 @@ function select(i) {
 }
 addEventListener("paste", () => { pastes++; mirror(); });
 addEventListener("input", mirror);
+// Initial focus can be lost while the window is being activated.
+addEventListener("focus", () => {
+  if (document.activeElement === document.body) fields[index].focus();
+  mirror();
+});
 addEventListener("focus", mirror, true);
 addEventListener("blur", mirror, true);
 addEventListener("keydown", e => {

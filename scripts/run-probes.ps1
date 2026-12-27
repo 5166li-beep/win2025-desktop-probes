@@ -8,6 +8,8 @@ $env:WIN_PROBE_DISPOSABLE = '1'
 . "$PSScriptRoot/kernel.ps1"
 $facts = New-Facts
 $context = [ordered]@{}
+$script:childDir = $null
+$stage = $pin = $null
 $rows = [ordered]@{}
 $report = [ordered]@{
     schema = 1
@@ -104,7 +106,7 @@ function Write-Reports {
         ""
         "## Kernel observations / $($kernel.status)"
         ""
-        "Observer RID $($context.cross.child_integrity_rid) · target RID $($context.cross.parent_high_target_rid) · browser RID $($context.system_browser.rid)"
+        "Observer RID $($context.cross.child_integrity_rid) · target RID $($context.cross.parent_high_target_rid) · browser RID $($context.system_browser.rid) · launcher $($context.cross.launch_path)"
         ""
         '| ID | Status | Measurement |'
         '|---|---|---|'
@@ -140,12 +142,16 @@ try {
                     & "$PSScriptRoot/check-dependencies.ps1" -SelfTest
                     $data = @(& "$PSScriptRoot/check-dependencies.ps1" -Binary $Binary)
                 } else {
+                    if ($name -eq 'uipi') {
+                        $stage = [IO.Directory]::CreateTempSubdirectory('probe-')
+                        $pin = Initialize-Observer $stage.FullName (Resolve-Path -LiteralPath $Binary).Path $report.binary_sha256
+                    }
                     $data = Invoke-Probe $name
                 }
                 $rows[$name] = [ordered]@{status='PASS'; data=$data}
             } catch {
                 $state = if ($name -eq 'desktop') {'BLOCKED'} else {'FAIL'}
-                $message = if ($_.Exception.Message -match '^(Exit |Timeout |Incomplete |Malformed |Missing |Output pipe)') { $_.Exception.Message } else { 'Check failed at line ' + $_.InvocationInfo.ScriptLineNumber }
+                $message = if ($_.Exception.Message -match '^(Exit |Timeout |Incomplete |Malformed |Missing |Output pipe|ACL operation failed|Child image mismatch)') { $_.Exception.Message } else { 'Check failed at line ' + $_.InvocationInfo.ScriptLineNumber }
                 if ($rows[$name].data -is [Collections.IDictionary]) {
                     $rows[$name].status = $state
                     $rows[$name]['error'] = $message
@@ -167,6 +173,11 @@ try {
 } catch {
     $report['error'] = 'Verification interrupted at line ' + $_.InvocationInfo.ScriptLineNumber
 } finally {
+    if ($pin) { $pin.Dispose() }
+    if ($stage) {
+        try { $stage.Delete($true) }
+        catch { $context['cleanup_failed'] = $true; $report.status = 'FAIL' }
+    }
     Write-Reports
 }
 if ($report.status -ne 'PASS') { throw "Verification $($report.status). See report.json." }
